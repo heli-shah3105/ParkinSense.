@@ -9,7 +9,7 @@ from handwriting import read_handwriting, cer
 
 IMG_DIR = Path("test_images")
 GT_DIR = Path("ground_truth")
-LANGS = ("en",)   # ("hi", "en") for Hindi pages
+LANGS = ("en",)
 
 def main():
     images = sorted(p for p in IMG_DIR.iterdir()

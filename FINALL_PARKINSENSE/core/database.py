@@ -117,8 +117,8 @@ def init_db():
                 "Today, 10:42 AM",
                 "Sep 25, 2026",
                 "Completed",
-                "मुझे कल सुबह डॉक्टर के पास जाना है।",
-                "Hindi"
+                None,
+                None
             ),
             (
                 "act-102",
@@ -131,8 +131,8 @@ def init_db():
                 "Today, 09:15 AM",
                 "Sep 25, 2026",
                 "Completed",
-                "8.00 PM ला संध्याकाळचे औषध घ्या.",
-                "Marathi"
+                None,
+                None
             ),
             (
                 "act-103",

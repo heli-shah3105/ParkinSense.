@@ -87,7 +87,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # -----------------------------------------------------------------------------
-# Language Localization Dictionary
+# Language Localization Dictionary (English Only)
 # -----------------------------------------------------------------------------
 I18N = {
     "English": {
@@ -103,34 +103,6 @@ I18N = {
         "submit": "Submit for Analysis",
         "healthy": "Healthy (Normal Range)",
         "pd_detected": "Parkinson's Indicator Detected"
-    },
-    "Hindi": {
-        "title": "पार्किंसेन्स २.० (ParkinSense)",
-        "subtitle": "पार्किंसंस रोगियों के लिए स्क्रीनिंग, संचार और स्वास्थ्य प्रगति ट्रैकिंग मंच",
-        "home": "मुख्य पृष्ठ (Overview)",
-        "speech_test": "ध्वनि व वाणी परीक्षण (Speech)",
-        "writing_test": "हस्तलेख डिजिटल रूपांतरण (Writing)",
-        "spiral_test": "मोटर स्पाइरल परीक्षण (CNN)",
-        "progress": "प्रगति विश्लेषण चार्ट (Progress)",
-        "doctor": "चिकित्सक / डॉक्टर पृष्ठ",
-        "disclaimer": "सूचना: यह प्रणाली शोध-स्तरीय सहायता और स्क्रीनिंग प्रदान करती है, कोई अंतिम चिकित्सा निदान नहीं।",
-        "submit": "विश्लेषण करें",
-        "healthy": "सामान्य / स्वस्थ (Healthy)",
-        "pd_detected": "पार्किंसंस संकेत पाया गया"
-    },
-    "Marathi": {
-        "title": "पार्किंसेन्स २.० (ParkinSense)",
-        "subtitle": "पार्किन्सन्स रुग्णांसाठी स्क्रीनिंग, संवाद आणि प्रगती ट्रॅकिंग प्लॅटफॉर्म",
-        "home": "मुख्य माहिती (Overview)",
-        "speech_test": "आवाज आणि उच्चार चाचणी (Speech)",
-        "writing_test": "हस्ताक्षर रूपांतरण (Writing)",
-        "spiral_test": "मोटर स्पायरल चाचणी (CNN)",
-        "progress": "प्रगती आलेख (Progress)",
-        "doctor": "डॉक्टर / काळजीवाहक दृश्य",
-        "disclaimer": "सूचना: ही प्रणाली संशोधन सहाय्य आणि स्क्रीनिंगसाठी आहे, वैद्यकीय निदान नाही.",
-        "submit": "विश्लेषण करा",
-        "healthy": "निरोगी / सामान्य (Healthy)",
-        "pd_detected": "पार्किन्सन्सचे संभाव्य लक्षण"
     }
 }
 
@@ -141,8 +113,7 @@ with st.sidebar:
     st.image("https://api.iconify.design/lucide:activity.svg?color=%233D261D", width=48)
     st.title("ParkinSense 2.0")
     
-    selected_lang = st.selectbox("🌐 Language / भाषा", ["English", "Hindi", "Marathi"], index=0)
-    T = I18N[selected_lang]
+    T = I18N["English"]
     
     st.divider()
     page = st.radio(
@@ -368,13 +339,8 @@ elif page == T["writing_test"]:
                 st.subheader("Digitized Text Output")
                 final_text = st.text_area("Resulting Text", value=recognized_text, height=120)
                 
-                col_play, col_hi = st.columns(2)
-                with col_play:
-                    if st.button("🔊 Read Aloud in English"):
-                        st.audio(core.text_to_speech_bytes(final_text, lang="en"), format="audio/mp3")
-                with col_hi:
-                    if st.button("🔊 Read Aloud in Hindi"):
-                        st.audio(core.text_to_speech_bytes(final_text, lang="hi"), format="audio/mp3")
+                if st.button("🔊 Read Aloud"):
+                    st.audio(core.text_to_speech_bytes(final_text, lang="en"), format="audio/mp3")
 
 
 # =============================================================================

@@ -466,7 +466,7 @@
                 </div>
                 <div class="card-content">
                   <h3>Speak</h3>
-                  <p>Convert vocal speech into clear digital text with real-time audio transcription and multi-language translation.</p>
+                  <p>Convert vocal speech into clear digital text with real-time audio transcription.</p>
                 </div>
               </div>
               <button class="btn-primary-action" onclick="switchView('speak')">
@@ -672,13 +672,34 @@
             <p id="speak-status-prompt" style="font-size: 1rem; color: var(--text-secondary); font-weight: 500;">
               Tap the microphone to start recording speech.
             </p>
+
+            <div style="display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.65rem; margin-top: 1.25rem; width: 100%;">
+              <select id="speech-adapter-select" title="Select Speech Adapter" style="padding: 0.45rem 0.8rem; border-radius: var(--radius-md); border: 1px solid var(--border-light); background: var(--bg-surface); color: var(--text-primary);">
+                <option value="__auto__" selected>Auto (Best Accuracy: Dysarthric + Base)</option>
+                <option value="">Generalized Dysarthric Adapter (LoRA)</option>
+                <option value="__base__">Standard English Speech (Base Model)</option>
+              </select>
+              <input type="file" id="speech-upload-file" accept="audio/*" style="display: none;" onchange="handleSpeechFileUpload(event)">
+              <button type="button" class="btn-secondary" onclick="document.getElementById('speech-upload-file').click()">
+                Upload Audio
+              </button>
+              <select id="speech-sample-select" style="display: none; padding: 0.45rem 0.8rem; border-radius: var(--radius-md); border: 1px solid var(--border-light); background: var(--bg-surface); color: var(--text-primary);" onchange="handleSpeechSampleSelect(event)">
+                <option value="">Select Dataset Sample...</option>
+              </select>
+            </div>
+
+            <audio id="speech-audio-preview" controls style="display: none; width: 100%; margin-top: 1rem;"></audio>
+
+            <button type="button" id="speech-transcribe-btn" class="btn-primary-action" style="width: auto; margin-top: 1rem;" onclick="submitSpeechTranscription()" disabled>
+              Transcribe Speech (Enter) &rarr;
+            </button>
           </div>
 
           <!-- Output Transcription Box -->
           <div id="speak-transcription-output" class="transcription-output-box">
             <div class="output-header">
               <h4 style="font-size: 1.15rem; font-weight: 700;">Live Speech Transcription</h4>
-              <span class="status-badge">Ready</span>
+              <span id="speech-adapter-badge" class="status-badge">Ready</span>
             </div>
 
             <textarea id="transcription-text" class="transcription-textarea" placeholder="Your converted speech text will appear here..."></textarea>
@@ -695,10 +716,6 @@
               <button class="btn-secondary" onclick="saveSpeechActivity()">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
                 Save Entry
-              </button>
-              <button class="btn-secondary" onclick="handleTranslation()">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                Translate
               </button>
               <button class="btn-secondary btn-danger" onclick="document.getElementById('transcription-text').value=''; showToast('Cleared transcription');">
                 Clear
@@ -721,36 +738,13 @@
                   <strong id="voice-jitter" style="font-size: 1rem; color: #38B2AC;">0.42%</strong>
                 </div>
                 <div style="background: var(--bg-surface); padding: 0.6rem; border-radius: var(--radius-sm); border: 1px solid var(--border-light);">
-                  <div style="font-size: 0.7rem; color: var(--text-muted);">Shimmer</div>
-                  <strong id="voice-shimmer" style="font-size: 1rem; color: #38B2AC;">2.1%</strong>
+                  <div style="font-size: 0.7rem; color: var(--text-muted);">Confidence</div>
+                  <strong id="voice-confidence" style="font-size: 1rem; color: #38B2AC;">--%</strong>
                 </div>
                 <div style="background: var(--bg-surface); padding: 0.6rem; border-radius: var(--radius-sm); border: 1px solid var(--border-light);">
-                  <div style="font-size: 0.7rem; color: var(--text-muted);">HNR Ratio</div>
-                  <strong id="voice-hnr" style="font-size: 1rem; color: #805AD5;">19.4 dB</strong>
+                  <div style="font-size: 0.7rem; color: var(--text-muted);">Duration</div>
+                  <strong id="voice-duration" style="font-size: 1rem; color: #805AD5;">--s</strong>
                 </div>
-              </div>
-            </div>
-
-            <!-- Translation Panel -->
-            <div id="translation-result-panel" style="display: none; margin-top: 1.5rem;">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-                <div style="display: flex; align-items: center; gap: 0.5rem;">
-                  <label style="font-weight: 600; font-size: 0.9rem;">Translate to:</label>
-                  <select id="target-language-select" class="select-input" onchange="handleTranslation()" style="padding: 0.4rem 0.8rem; border-radius: var(--radius-md); border: 1px solid var(--border-light);">
-                    <option value="Hindi">Hindi (हिंदी)</option>
-                    <option value="Marathi">Marathi (मराठी)</option>
-                    <option value="Spanish">Spanish (Español)</option>
-                    <option value="French">French (Français)</option>
-                    <option value="German">German (Deutsch)</option>
-                  </select>
-                </div>
-                <button class="btn-secondary" style="padding: 0.35rem 0.75rem;" onclick="speakCurrentText('translated-text-box', document.getElementById('target-language-select').value)">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-                  Speak Translation
-                </button>
-              </div>
-
-              <div id="translated-text-box" style="background: var(--bg-surface); padding: 1rem; border-radius: var(--radius-md); font-size: 1.05rem; color: var(--text-primary); font-weight: 600; border: 1px solid var(--border-light);">
               </div>
             </div>
           </div>

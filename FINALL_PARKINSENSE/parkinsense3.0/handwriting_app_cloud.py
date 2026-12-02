@@ -19,10 +19,10 @@ except Exception:
 with st.sidebar:
     api_key = st.text_input("Gemini API key", value=default_key, type="password",
                             help="Free key: https://aistudio.google.com/apikey")
-    lang = st.selectbox("Voice language", ["English", "Hindi", "Marathi"])
+    lang = "English"
     use_browser_voice = st.checkbox("Use browser voice (works offline)", value=False)
 
-TTS = {"English": ("en", "en-US"), "Hindi": ("hi", "hi-IN"), "Marathi": ("mr", "mr-IN")}
+TTS = {"English": ("en", "en-US")}
 
 
 def browser_speak(text, tag):

@@ -128,14 +128,12 @@ def main():
         st.header("⚙️ Settings")
         engine = st.radio("Reading mode",
                           ["🧠 TrOCR — best accuracy (English cursive)",
-                           "🚀 EasyOCR — fast (needed for Hindi)",
-                           "🛡️ Fusion — TrOCR + validator"])
+                           "🚀 EasyOCR — fast (English)",
+                           "🛡️ Fusion — TrOCR + EasyOCR validator"])
         use_trocr = engine.startswith("🧠")
         use_fusion = engine.startswith("🛡️")
-        validator_choice = st.radio("Validator", ["EasyOCR", "Gemini"], index=0,
-                                   help="When TrOCR confidence is low, re-run with the chosen validator.") if use_fusion else "easyocr"
-        gemini_api_key = st.text_input("Gemini API key", type="password",
-                                       help="Only needed for the Gemini validator.") if use_fusion and validator_choice == "Gemini" else None
+        validator_choice = "EasyOCR"
+        gemini_api_key = None
         if use_trocr or use_fusion:
             size = st.selectbox("TrOCR model size", index=1,
                                 options=["base (smaller download)",
@@ -151,13 +149,10 @@ def main():
             white_bg, spell_fix = True, True
             min_confidence = 0.72
 
-        lang_name = st.selectbox("Writing language",
-                                 ["English", "Hindi", "Hindi + English"],
-                                 disabled=use_trocr or use_fusion,
-                                 help="TrOCR is English-only; switch to EasyOCR or use fusion for Hindi.")
-        LANG_CODES = {"English": ("en",), "Hindi": ("hi",), "Hindi + English": ("hi", "en")}
-        TTS_CODES  = {"English": "en",      "Hindi": "hi",      "Hindi + English": "hi"}
-        TTS_TAGS   = {"English": "en-US",   "Hindi": "hi-IN",   "Hindi + English": "hi-IN"}
+        lang_name  = "English"
+        LANG_CODES = {"English": ("en",)}
+        TTS_CODES  = {"English": "en"}
+        TTS_TAGS   = {"English": "en-US"}
         enhance    = st.checkbox("Enhance photo before reading", value=True)
         show_boxes = st.checkbox("Show what the model saw", value=True)
 

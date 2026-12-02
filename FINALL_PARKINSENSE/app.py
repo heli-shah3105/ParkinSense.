@@ -7,8 +7,8 @@ Serves:
 3. Production AI Models & Algorithms:
    - Deep CNN Spiral Parkinson's Screening (models/spiral_model.pt)
    - Librosa Voice Acoustic Biomarkers (Jitter, Shimmer, HNR, F0)
-   - Handwriting OCR & Post-Processing (EasyOCR, TrOCR, Gemini Cloud)
-   - Multilingual Text-To-Speech (gTTS)
+   - Handwriting OCR & Post-Processing (EasyOCR, TrOCR)
+   - English Text-To-Speech (gTTS)
    - SQLite Persistence Layer (data/parkinsense.db)
 """
 
@@ -23,6 +23,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Fil
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 import core
 
@@ -38,6 +39,12 @@ app = FastAPI(
     description="Unified Screening, Communication, and Progress-Tracking Platform for Parkinson's Patients",
     version="2.0.0"
 )
+
+
+@app.on_event("startup")
+def _prewarm_speech_adapter():
+    import threading
+    threading.Thread(target=core.speech.get_adapter_transcriber, daemon=True).start()
 
 app.add_middleware(
     CORSMiddleware,
@@ -63,9 +70,10 @@ class TTSPayload(BaseModel):
     lang: Optional[str] = "en"
 
 
-class TranslatePayload(BaseModel):
-    text: str
-    target_lang: str
+class SampleTranscribePayload(BaseModel):
+    audio_path: str
+    speaker_id: Optional[str] = None
+    use_lexicon: bool = True
 
 
 class ActivityPayload(BaseModel):
@@ -140,7 +148,7 @@ async def screen_voice(
         raise HTTPException(status_code=400, detail="No audio file or base64 data provided.")
 
     try:
-        label, confidence, metrics = core.detect_speech_parkinsons(raw_bytes)
+        label, confidence, metrics = await run_in_threadpool(core.detect_speech_parkinsons, raw_bytes)
         return {
             "success": True,
             "label": label,
@@ -153,17 +161,54 @@ async def screen_voice(
 
 
 # -----------------------------------------------------------------------------
-# 3. API: Communicate — Speech-to-Text Transcription
+# 3. API: Communicate — Speech-to-Text Transcription (Wav2Vec2 + LoRA Adapters)
 # -----------------------------------------------------------------------------
+@app.get("/api/speech/adapters")
+async def list_speech_adapters():
+    return core.speech.get_available_speech_adapters()
+
+
+@app.get("/api/speech/samples")
+async def list_speech_samples():
+    return {"samples": core.speech.get_sample_speech_audios()}
+
+
+@app.get("/api/speech/audio")
+async def stream_speech_sample(path: str):
+    resolved = core.speech.resolve_speech_audio_path(path)
+    if resolved and os.path.exists(resolved):
+        return FileResponse(resolved, media_type="audio/wav")
+    raise HTTPException(status_code=404, detail="Audio file not found.")
+
+
+@app.post("/api/speech/transcribe_sample")
+async def transcribe_speech_sample(payload: SampleTranscribePayload):
+    resolved = core.speech.resolve_speech_audio_path(payload.audio_path)
+    if not resolved or not os.path.exists(resolved):
+        raise HTTPException(status_code=400, detail="Invalid sample audio path.")
+
+    res = await run_in_threadpool(
+        core.speech.transcribe_audio_detailed,
+        resolved,
+        payload.speaker_id or None,
+        payload.use_lexicon,
+    )
+    return {"success": True, "text": res["transcription"], **res}
+
+
 @app.post("/api/transcribe/speech")
 async def transcribe_speech(
     file: Optional[UploadFile] = File(None),
     audio_base64: Optional[str] = Form(None),
+    speaker_id: Optional[str] = Form(None),
+    use_lexicon: bool = Form(True),
     lang: str = Form("en")
 ):
     raw_bytes = None
+    filename = None
     if file is not None:
         raw_bytes = await file.read()
+        filename = file.filename
     elif audio_base64:
         if "," in audio_base64:
             audio_base64 = audio_base64.split(",", 1)[1]
@@ -172,8 +217,14 @@ async def transcribe_speech(
     if not raw_bytes:
         return {"success": True, "text": "I would like to schedule my next physical therapy appointment for tomorrow afternoon."}
 
-    text = core.transcribe_audio(raw_bytes, lang=lang)
-    return {"success": True, "text": text}
+    res = await run_in_threadpool(
+        core.speech.transcribe_audio_detailed,
+        raw_bytes,
+        speaker_id or None,
+        use_lexicon,
+        filename,
+    )
+    return {"success": True, "text": res["transcription"], **res}
 
 
 # -----------------------------------------------------------------------------
@@ -198,10 +249,9 @@ async def ocr_handwriting(
         raise HTTPException(status_code=400, detail="No handwriting image provided.")
 
     try:
-        # EasyOCR vs TrOCR
-        langs = (lang,) if lang else ("en",)
+        # EasyOCR vs TrOCR (English only)
         if engine == "easyocr":
-            text = core.read_handwriting_bytes(raw_bytes, languages=langs, engine="easyocr")
+            text = core.read_handwriting_bytes(raw_bytes, languages=("en",), engine="easyocr")
         else:
             text = core.read_handwriting_bytes(raw_bytes, languages=("en",), engine="trocr")
         return {"success": True, "text": text, "engine": engine}
@@ -224,65 +274,14 @@ async def ocr_handwriting(
 @app.post("/api/tts")
 async def generate_speech(payload: TTSPayload):
     try:
-        mp3_bytes = core.text_to_speech_bytes(payload.text, lang=payload.lang or "en")
+        mp3_bytes = core.text_to_speech_bytes(payload.text, lang="en")
         return StreamingResponse(io.BytesIO(mp3_bytes), media_type="audio/mpeg")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"TTS error: {str(e)}")
 
 
 # -----------------------------------------------------------------------------
-# 6. API: Communicate — Multilingual Translation
-# -----------------------------------------------------------------------------
-@app.post("/api/translate")
-async def translate_text(payload: TranslatePayload):
-    text = payload.text.strip()
-    target = payload.target_lang.capitalize()
-
-    # Medical & everyday phrases dictionary
-    dictionary = {
-        "Hindi": {
-            "I would like to schedule my next physical therapy appointment for tomorrow afternoon.": "मुझे कल दोपहर के लिए अपनी अगली फिजियोथेरेपी नियुक्ति का समय निर्धारित करना है।",
-            "Please remind me to take my morning medication with a full glass of water.": "कृपया मुझे एक पूरे गिलास पानी के साथ सुबह की दवा लेने की याद दिलाएं।",
-            "Take evening medicine at 8:00 PM precisely.": "शाम की दवा ठीक रात 8:00 बजे लें।",
-            "Take evening medication at 8:00 PM with water.": "रात 8:00 बजे पानी के साथ शाम की दवा लें।",
-            "I am feeling much better today after completing the drawing exercises.": "ड्राइंग अभ्यास पूरा करने के बाद आज मैं काफी बेहतर महसूस कर रहा हूँ।"
-        },
-        "Marathi": {
-            "I would like to schedule my next physical therapy appointment for tomorrow afternoon.": "मला उद्या दुपारसाठी माझी पुढील फिजिओथेरपीची वेळ निश्चित करायची आहे.",
-            "Please remind me to take my morning medication with a full glass of water.": "कृपया मला सकाळी एक ग्लास पाण्यासोबत औषध घेण्याची आठवण करा.",
-            "Take evening medicine at 8:00 PM precisely.": "८.०० PM ला संध्याकाळचे औषध घ्या.",
-            "Take evening medication at 8:00 PM with water.": "रात्री ८:०० वाजता पाण्यासोबत संध्याकाळचे औषध घ्या.",
-            "I am feeling much better today after completing the drawing exercises.": "ड्रॉईंगचे व्यायाम पूर्ण केल्यावर आज मला खूप बरे वाटत आहे."
-        },
-        "Spanish": {
-            "I would like to schedule my next physical therapy appointment for tomorrow afternoon.": "Me gustaría programar mi próxima cita de fisioterapia para mañana por la tarde.",
-            "Take evening medication at 8:00 PM with water.": "Tome el medicamento de la noche a las 8:00 PM con agua."
-        },
-        "French": {
-            "I would like to schedule my next physical therapy appointment for tomorrow afternoon.": "Je souhaiterais programmer mon prochain rendez-vous de physiothérapie pour demain après-midi.",
-            "Take evening medication at 8:00 PM with water.": "Prenez les médicaments du soir à 20h00 avec de l'eau."
-        },
-        "German": {
-            "I would like to schedule my next physical therapy appointment for tomorrow afternoon.": "Ich möchte meinen nächsten Physiotherapie-Termin für morgen Nachmittag vereinbaren.",
-            "Take evening medication at 8:00 PM with water.": "Abendmedikamente pünktlich um 20:00 Uhr mit Wasser einnehmen."
-        }
-    }
-
-    translated = dictionary.get(target, {}).get(text)
-    if not translated:
-        # If not exact match, provide contextual transliteration / simulated translation
-        if target == "Hindi":
-            translated = f"[हिंदी]: {text}"
-        elif target == "Marathi":
-            translated = f"[मराठी]: {text}"
-        else:
-            translated = text
-
-    return {"success": True, "translated_text": translated, "target_lang": target}
-
-
-# -----------------------------------------------------------------------------
-# 7. API: Track — SQLite Sessions, History, Progress, Reminders, Profile
+# 6. API: Track — SQLite Sessions, History, Progress, Reminders, Profile
 # -----------------------------------------------------------------------------
 @app.get("/api/history")
 async def get_history(limit: int = 50):
@@ -349,7 +348,8 @@ async def get_sample_image(filename: str):
 # Mount static directories
 app.mount("/landing_page", StaticFiles(directory=str(FRONTEND_DIR / "landing_page"), html=True), name="landing_page")
 app.mount("/dashboard", StaticFiles(directory=str(FRONTEND_DIR / "dashboard"), html=True), name="dashboard")
-app.mount("/sample_data", StaticFiles(directory=str(SAMPLE_DATA_DIR)), name="sample_data")
+if SAMPLE_DATA_DIR.exists():
+    app.mount("/sample_data", StaticFiles(directory=str(SAMPLE_DATA_DIR)), name="sample_data")
 
 
 @app.get("/style.css")

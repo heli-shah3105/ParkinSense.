@@ -99,9 +99,9 @@ class AudioEngine {
   }
 
   stop() {
-    if (this.osc) { try { this.osc.stop(); this.osc.disconnect(); } catch (e) {} }
-    if (this.subOsc) { try { this.subOsc.stop(); this.subOsc.disconnect(); } catch (e) {} }
-    if (this.ctx) { try { this.ctx.close(); } catch (e) {} }
+    if (this.osc) { try { this.osc.stop(); this.osc.disconnect(); } catch (e) { } }
+    if (this.subOsc) { try { this.subOsc.stop(); this.subOsc.disconnect(); } catch (e) { } }
+    if (this.ctx) { try { this.ctx.close(); } catch (e) { } }
     this.isActive = false;
   }
 
@@ -131,7 +131,7 @@ class AudioEngine {
 
       toneOsc.start();
       toneOsc.stop(this.ctx.currentTime + 0.3);
-    } catch (err) {}
+    } catch (err) { }
   }
 }
 
@@ -261,7 +261,7 @@ class IntroController {
           this.sparkle.style.left = `${screenX}px`;
           this.sparkle.style.top = `${screenY}px`;
         }
-      } catch (e) {}
+      } catch (e) { }
     }
   }
 
@@ -573,42 +573,149 @@ async function loadDataFromBackend() {
 }
 
 /* ==========================================================================
-   7. SPEAK MODULE: WEBSPEECH + LIBROSA ACOUSTIC BIOMARKERS
+   7. SPEAK MODULE: WAV2VEC2 + LORA DYSARTHRIC ADAPTERS + ACOUSTIC BIOMARKERS
    ========================================================================== */
 let mediaRecorder = null;
 let audioChunks = [];
-let recognition = null;
 let isRecording = false;
 let recordTimerInterval = null;
 let recordSeconds = 0;
+let speechAudioCtx = null;
+let speechMicStream = null;
+let speechProcessor = null;
+let speechInputSource = null;
+let speechPcmBuffers = [];
+let speechRecordingLength = 0;
+let pendingSpeechAudio = null;
+
+async function resampleSpeechAudioTo16k(buffer, sampleRate) {
+  const outSampleRate = 16000;
+  if (sampleRate === outSampleRate) return buffer;
+
+  // Browser-native polyphase anti-aliased resampling via OfflineAudioContext
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (OfflineCtx && buffer.length > 0) {
+    try {
+      const targetLen = Math.max(1, Math.round((buffer.length * outSampleRate) / sampleRate));
+      const offlineCtx = new OfflineCtx(1, targetLen, outSampleRate);
+      const audioBuf = offlineCtx.createBuffer(1, buffer.length, sampleRate);
+      audioBuf.copyToChannel(buffer, 0);
+      const src = offlineCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(offlineCtx.destination);
+      src.start(0);
+      const rendered = await offlineCtx.startRendering();
+      return rendered.getChannelData(0);
+    } catch (e) {
+      console.warn("OfflineAudioContext resample fallback:", e);
+    }
+  }
+
+  // Linear-interpolation fallback
+  const ratio = sampleRate / outSampleRate;
+  const newLength = Math.max(1, Math.round(buffer.length / ratio));
+  const result = new Float32Array(newLength);
+  for (let i = 0; i < newLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = buffer[idx] || 0;
+    const s1 = buffer[Math.min(idx + 1, buffer.length - 1)] || 0;
+    result[i] = s0 + (s1 - s0) * frac;
+  }
+  return result;
+}
+
+function encodeSpeechWAV(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    offset += 2;
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+async function loadSpeechModuleMetadata() {
+  try {
+    const res = await fetch('/api/speech/adapters');
+    if (res.ok) {
+      const data = await res.json();
+      const select = document.getElementById('speech-adapter-select');
+      if (select) {
+        select.innerHTML = `
+          <option value="__auto__" selected>Auto (Best Accuracy: Dysarthric + Base)</option>
+          <option value="">Generalized Dysarthric Adapter (LoRA)</option>
+          <option value="__base__">Standard English Speech (Base Model)</option>
+        `;
+        if (data.speaker_adapters) {
+          for (const [spk, meta] of Object.entries(data.speaker_adapters)) {
+            const opt = document.createElement('option');
+            opt.value = spk;
+            opt.textContent = `Speaker Adapter: ${spk} (${meta.severity || 'Unknown'})`;
+            select.appendChild(opt);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.log("Speech adapters list unavailable:", e);
+  }
+
+  try {
+    const sRes = await fetch('/api/speech/samples');
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      const sampleSelect = document.getElementById('speech-sample-select');
+      if (sampleSelect && sData.samples && sData.samples.length > 0) {
+        sampleSelect.innerHTML = '<option value="">Select Dataset Sample...</option>';
+        sData.samples.forEach((s) => {
+          const opt = document.createElement('option');
+          opt.value = s.path;
+          opt.textContent = `[${s.speaker}] ${s.filename} (${s.severity || 'N/A'})`;
+          sampleSelect.appendChild(opt);
+        });
+        sampleSelect.style.display = 'inline-block';
+      }
+    }
+  } catch (e) {
+    console.log("Speech samples list unavailable:", e);
+  }
+}
 
 function initSpeakRecorder() {
   const micBtn = document.getElementById('speak-mic-btn');
+  loadSpeechModuleMetadata();
   if (!micBtn) return;
-
-  // Initialize Web Speech API if supported
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (SpeechRec) {
-    recognition = new SpeechRec();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = 'en-US';
-
-    recognition.onresult = (event) => {
-      let fullTranscript = '';
-      for (let i = 0; i < event.results.length; i++) {
-        fullTranscript += event.results[i][0].transcript + ' ';
-      }
-      const textarea = document.getElementById('transcription-text');
-      if (textarea) textarea.value = fullTranscript.trim();
-    };
-
-    recognition.onerror = (e) => {
-      console.warn("Speech recognition notice:", e.error);
-    };
-  }
-
   micBtn.addEventListener('click', toggleSpeechRecording);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && state.activeView === 'speak' && pendingSpeechAudio && !isRecording) {
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if (tag !== 'textarea' && tag !== 'button') {
+        e.preventDefault();
+        submitSpeechTranscription();
+      }
+    }
+  });
 }
 
 async function toggleSpeechRecording() {
@@ -618,31 +725,40 @@ async function toggleSpeechRecording() {
   const statusPrompt = document.getElementById('speak-status-prompt');
 
   if (!isRecording) {
-    // Start Recording
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaRecorder = new MediaRecorder(stream);
+      speechMicStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      speechPcmBuffers = [];
+      speechRecordingLength = 0;
       audioChunks = [];
 
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunks.push(e.data);
-      };
-
-      mediaRecorder.onstop = async () => {
-        const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
-        await processRecordedVoice(audioBlob);
-        stream.getTracks().forEach((track) => track.stop());
-      };
-
-      mediaRecorder.start();
-      if (recognition) {
-        try { recognition.start(); } catch (e) {}
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextClass) {
+        speechAudioCtx = new AudioContextClass();
+        if (speechAudioCtx.state === 'suspended') await speechAudioCtx.resume();
+        speechInputSource = speechAudioCtx.createMediaStreamSource(speechMicStream);
+        speechProcessor = speechAudioCtx.createScriptProcessor(4096, 1, 1);
+        speechProcessor.onaudioprocess = (e) => {
+          if (!isRecording) return;
+          const ch = e.inputBuffer.getChannelData(0);
+          speechPcmBuffers.push(new Float32Array(ch));
+          speechRecordingLength += ch.length;
+        };
+        speechInputSource.connect(speechProcessor);
+        speechProcessor.connect(speechAudioCtx.destination);
+      } else {
+        mediaRecorder = new MediaRecorder(speechMicStream);
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunks.push(e.data);
+        };
+        mediaRecorder.start();
       }
 
       isRecording = true;
       micBtn.classList.add('recording');
       if (waveVisualizer) waveVisualizer.classList.add('active');
-      if (statusPrompt) statusPrompt.innerText = "Listening... Speak clearly into your microphone.";
+      if (statusPrompt) statusPrompt.innerText = "Listening (16kHz PCM)... Speak clearly into your microphone.";
 
       recordSeconds = 0;
       recordTimerInterval = setInterval(() => {
@@ -651,57 +767,266 @@ async function toggleSpeechRecording() {
         const secs = String(recordSeconds % 60).padStart(2, '0');
         if (timerEl) timerEl.innerText = `${mins}:${secs}`;
       }, 1000);
-
     } catch (err) {
       showToast("Microphone access blocked or unavailable");
       console.warn("Mic access error:", err);
     }
   } else {
-    // Stop Recording
     isRecording = false;
     clearInterval(recordTimerInterval);
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
-    if (recognition) {
-      try { recognition.stop(); } catch (e) {}
-    }
-
     micBtn.classList.remove('recording');
     if (waveVisualizer) waveVisualizer.classList.remove('active');
-    if (statusPrompt) statusPrompt.innerText = "Processing acoustic biomarkers...";
+    if (statusPrompt) statusPrompt.innerText = "Transcribing with dysarthric speech adapter...";
+
+    let audioBlob = null;
+    let filename = 'mic_recording_16k.wav';
+
+    if (speechProcessor) { speechProcessor.disconnect(); speechProcessor = null; }
+    if (speechInputSource) { speechInputSource.disconnect(); speechInputSource = null; }
+
+    if (speechAudioCtx) {
+      const origRate = speechAudioCtx.sampleRate || 16000;
+      if (speechAudioCtx.state !== 'closed') await speechAudioCtx.close();
+      speechAudioCtx = null;
+      if (speechRecordingLength > 0) {
+        const merged = new Float32Array(speechRecordingLength);
+        let offset = 0;
+        for (const b of speechPcmBuffers) {
+          merged.set(b, offset);
+          offset += b.length;
+        }
+        const downsampled = await resampleSpeechAudioTo16k(merged, origRate);
+        audioBlob = encodeSpeechWAV(downsampled, 16000);
+      }
+    } else if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      await new Promise((resolve) => {
+        mediaRecorder.onstop = resolve;
+        mediaRecorder.stop();
+      });
+      audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+      filename = 'recording.webm';
+    }
+
+    if (speechMicStream) {
+      speechMicStream.getTracks().forEach((track) => track.stop());
+      speechMicStream = null;
+    }
+
+    setPendingSpeechBlob(audioBlob, filename);
   }
 }
 
-async function processRecordedVoice(audioBlob) {
-  const statusPrompt = document.getElementById('speak-status-prompt');
+async function fetchWithTimeout(url, options = {}, timeoutMs = 45000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const formData = new FormData();
-    formData.append('file', audioBlob, 'recording.wav');
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-    const res = await fetch('/api/screen/voice', {
-      method: 'POST',
-      body: formData
-    });
+async function processRecordedVoice(audioBlob, filename = 'recording.wav') {
+  const outputBox = document.getElementById('speak-transcription-output');
+  const statusPrompt = document.getElementById('speak-status-prompt');
+  const textarea = document.getElementById('transcription-text');
+  const badge = document.getElementById('speech-adapter-badge');
+  const speakerId = document.getElementById('speech-adapter-select')?.value ?? '__auto__';
+  let toastMsg = "Speech converted to English text using adapter!";
 
-    if (res.ok) {
-      const data = await res.json();
-      if (data.biomarkers) {
-        document.getElementById('voice-f0').innerText = `${Math.round(data.biomarkers.fundamental_frequency_f0 || 165)} Hz`;
-        document.getElementById('voice-jitter').innerText = `${(data.biomarkers.jitter_percent || 0.42).toFixed(2)}%`;
-        document.getElementById('voice-shimmer').innerText = `${(data.biomarkers.shimmer_percent || 2.1).toFixed(1)}%`;
-        document.getElementById('voice-hnr').innerText = `${(data.biomarkers.hnr_db || 19.4).toFixed(1)} dB`;
+  if (statusPrompt) statusPrompt.innerText = "Transcribing with dysarthric speech adapter & analyzing biomarkers...";
 
-        const badge = document.getElementById('voice-screen-label');
-        if (badge) {
-          badge.innerText = data.dysphonia_risk === 'Parkinson-related Dysphonia Risk' ? 'Acoustic Tremor Detected' : 'Normal Stability';
-          badge.style.color = data.dysphonia_risk === 'Parkinson-related Dysphonia Risk' ? '#C5705D' : '#38B2AC';
+  try {
+    if (audioBlob && audioBlob.size > 100) {
+      const vForm = new FormData();
+      vForm.append('file', audioBlob, filename);
+
+      const tForm = new FormData();
+      tForm.append('file', audioBlob, filename);
+      tForm.append('speaker_id', speakerId);
+      tForm.append('use_lexicon', speakerId === '__base__' ? 'false' : 'true');
+
+      const [tResult, vResult] = await Promise.allSettled([
+        fetchWithTimeout('/api/transcribe/speech', { method: 'POST', body: tForm }, 60000),
+        fetchWithTimeout('/api/screen/voice', { method: 'POST', body: vForm }, 25000),
+      ]);
+
+      if (vResult.status === 'fulfilled' && vResult.value.ok) {
+        try {
+          const data = await vResult.value.json();
+          const m = data.metrics || data.biomarkers || {};
+          document.getElementById('voice-f0').innerText = `${Math.round(m.mean_f0_hz || m.fundamental_frequency_f0 || 165)} Hz`;
+          document.getElementById('voice-jitter').innerText = `${Number(m.jitter_pct || m.jitter_percent || 0.42).toFixed(2)}%`;
+
+          const screenBadge = document.getElementById('voice-screen-label');
+          if (screenBadge) {
+            const isPd = data.label === 'Parkinson' || data.dysphonia_risk === 'Parkinson-related Dysphonia Risk';
+            screenBadge.innerText = isPd ? 'Elevated Dysphonia Indicator' : 'Normal Stability';
+            screenBadge.style.color = isPd ? '#C5705D' : '#38B2AC';
+          }
+        } catch (vErr) {
+          console.warn("Voice metrics parse notice:", vErr);
         }
       }
+
+      if (tResult.status === 'fulfilled') {
+        const tRes = tResult.value;
+        if (tRes.ok) {
+          const tData = await tRes.json();
+          const text = (tData.transcription || tData.text || '').trim();
+          if (textarea) {
+            textarea.value = text || '[No speech detected — please speak closer to the microphone and try again]';
+          }
+          if (badge) {
+            const confPct = tData.confidence ? ` • ${Math.round(tData.confidence * 100)}%` : '';
+            badge.innerText = `${tData.adapter_used || 'adapter'}${confPct}`;
+          }
+          const confEl = document.getElementById('voice-confidence');
+          if (confEl && tData.confidence !== undefined) {
+            confEl.innerText = `${Math.round(tData.confidence * 100)}%`;
+          }
+          const durEl = document.getElementById('voice-duration');
+          if (durEl && tData.duration_sec !== undefined) {
+            durEl.innerText = `${Number(tData.duration_sec).toFixed(2)}s`;
+          }
+          if (!text) toastMsg = "No clear speech detected in recording.";
+        } else {
+          const errText = await tRes.text();
+          console.error("Transcription HTTP error:", tRes.status, errText);
+          if (textarea) textarea.value = `[Transcription error (${tRes.status}) — check server console]`;
+          if (badge) badge.innerText = "Error";
+          toastMsg = `Speech transcription failed (${tRes.status}).`;
+        }
+      } else {
+        throw tResult.reason;
+      }
+    } else {
+      toastMsg = "Audio clip was empty — please record or upload audio.";
     }
   } catch (err) {
-    console.log("Voice screening analysis fallback:", err);
+    console.warn("Speech API error:", err);
+    if (textarea) {
+      textarea.value = err?.name === 'AbortError'
+        ? '[Transcription timed out — please try again (model may still be warming up)]'
+        : `[Could not reach speech server: ${err.message}]`;
+    }
+    toastMsg = err?.name === 'AbortError' ? "Transcription timed out — try again." : "Speech server connection error.";
   } finally {
     if (statusPrompt) statusPrompt.innerText = "Tap the microphone to start recording speech.";
-    showToast("Voice analysis complete");
+    if (outputBox) {
+      outputBox.style.display = 'block';
+      outputBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    showToast(toastMsg);
+  }
+}
+
+function setPendingSpeechBlob(blob, filename = 'recording.wav') {
+  if (!blob || blob.size <= 100) {
+    showToast("No audio captured. Please try recording or uploading again.");
+    return;
+  }
+  pendingSpeechAudio = { type: 'blob', blob, filename };
+  const preview = document.getElementById('speech-audio-preview');
+  if (preview) {
+    preview.src = URL.createObjectURL(blob);
+    preview.style.display = 'block';
+  }
+  const btn = document.getElementById('speech-transcribe-btn');
+  if (btn) btn.disabled = false;
+  const statusPrompt = document.getElementById('speak-status-prompt');
+  if (statusPrompt) statusPrompt.innerText = "Audio ready! Press Enter or click 'Transcribe Speech' to process.";
+  showToast("Audio ready — press Enter or click Transcribe Speech");
+}
+
+async function submitSpeechTranscription() {
+  if (!pendingSpeechAudio) {
+    showToast("Record, upload, or select an audio file first.");
+    return;
+  }
+
+  const btn = document.getElementById('speech-transcribe-btn');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "Processing Speech...";
+  }
+
+  try {
+    if (pendingSpeechAudio.type === 'sample') {
+      await transcribeSpeechSamplePath(pendingSpeechAudio.path);
+    } else {
+      await processRecordedVoice(pendingSpeechAudio.blob, pendingSpeechAudio.filename);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = "Transcribe Speech (Enter) &rarr;";
+    }
+  }
+}
+
+async function handleSpeechFileUpload(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  setPendingSpeechBlob(file, file.name);
+  event.target.value = '';
+}
+
+async function handleSpeechSampleSelect(event) {
+  const samplePath = event.target.value;
+  if (!samplePath) return;
+  pendingSpeechAudio = { type: 'sample', path: samplePath };
+  const preview = document.getElementById('speech-audio-preview');
+  if (preview) {
+    preview.src = `/api/speech/audio?path=${encodeURIComponent(samplePath)}`;
+    preview.style.display = 'block';
+  }
+  const btn = document.getElementById('speech-transcribe-btn');
+  if (btn) btn.disabled = false;
+  const statusPrompt = document.getElementById('speak-status-prompt');
+  if (statusPrompt) statusPrompt.innerText = "Sample audio selected! Press Enter or click 'Transcribe Speech' to process.";
+  showToast("Sample audio ready — press Enter or click Transcribe Speech");
+}
+
+async function transcribeSpeechSamplePath(samplePath) {
+
+  const textarea = document.getElementById('transcription-text');
+  const badge = document.getElementById('speech-adapter-badge');
+  const statusPrompt = document.getElementById('speak-status-prompt');
+  const speakerId = document.getElementById('speech-adapter-select')?.value ?? '';
+
+  if (statusPrompt) statusPrompt.innerText = "Decoding dataset sample with dysarthric speech adapter...";
+  try {
+    const res = await fetch('/api/speech/transcribe_sample', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audio_path: samplePath,
+        speaker_id: speakerId || null,
+        use_lexicon: speakerId !== '__base__'
+      })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (textarea) textarea.value = data.transcription || data.text || '';
+      if (badge) {
+        const confPct = data.confidence ? ` • ${Math.round(data.confidence * 100)}%` : '';
+        badge.innerText = `${data.adapter_used || 'adapter'}${confPct}`;
+      }
+      const confEl = document.getElementById('voice-confidence');
+      if (confEl && data.confidence !== undefined) {
+        confEl.innerText = `${Math.round(data.confidence * 100)}%`;
+      }
+      const durEl = document.getElementById('voice-duration');
+      if (durEl && data.duration_sec !== undefined) {
+        durEl.innerText = `${Number(data.duration_sec).toFixed(2)}s`;
+      }
+      showToast("Sample speech transcribed!");
+    }
+  } catch (e) {
+    console.warn("Sample transcription error:", e);
+  } finally {
+    if (statusPrompt) statusPrompt.innerText = "Tap the microphone to start recording speech.";
   }
 }
 
@@ -717,7 +1042,7 @@ async function speakCurrentText(elementId, lang = 'en') {
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, lang: lang === 'Hindi' ? 'hi' : (lang === 'Marathi' ? 'mr' : 'en') })
+      body: JSON.stringify({ text, lang: 'en' })
     });
 
     if (res.ok) {
@@ -728,7 +1053,7 @@ async function speakCurrentText(elementId, lang = 'en') {
       showToast("Playing synthesized voice");
       return;
     }
-  } catch (err) {}
+  } catch (err) { }
 
   // Fallback to client browser speechSynthesis
   if ('speechSynthesis' in window) {
@@ -740,36 +1065,8 @@ async function speakCurrentText(elementId, lang = 'en') {
 }
 
 async function handleTranslation() {
-  const textarea = document.getElementById('transcription-text');
-  const targetLangSelect = document.getElementById('target-language-select');
-  const resultPanel = document.getElementById('translation-result-panel');
-  const textBox = document.getElementById('translated-text-box');
-
-  const text = textarea ? textarea.value.trim() : '';
-  const targetLang = targetLangSelect ? targetLangSelect.value : 'Hindi';
-
-  if (!text) {
-    showToast("Please speak or enter text first");
-    return;
-  }
-
-  showToast(`Translating into ${targetLang}...`);
-  try {
-    const res = await fetch('/api/translate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, target_lang: targetLang })
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      if (textBox) textBox.innerText = data.translation;
-      if (resultPanel) resultPanel.style.display = 'block';
-      showToast("Translation complete");
-    }
-  } catch (err) {
-    showToast("Translation service unavailable");
-  }
+  // English-only mode; multi-language translation disabled
+  return;
 }
 
 function saveSpeechActivity() {
@@ -797,7 +1094,7 @@ function saveSpeechActivity() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(act)
-  }).catch(() => {});
+  }).catch(() => { });
 }
 
 /* ==========================================================================
@@ -964,7 +1261,7 @@ function saveWriteActivity() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(act)
-  }).catch(() => {});
+  }).catch(() => { });
 }
 
 /* ==========================================================================
@@ -1134,7 +1431,7 @@ function displayMotorResults(data) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(act)
-  }).catch(() => {});
+  }).catch(() => { });
 
   showToast(`Assessment complete: ${data.prediction}`);
 }

@@ -307,7 +307,7 @@ def analyze(img_bgr, languages=("en",), enhance=True, gpu=False,
 
     if engine == "trocr":
         if len(languages) != 1 or languages[0] != "en":
-            raise ValueError("TrOCR is English-only; use EasyOCR for Hindi or mixed-language input.")
+            raise ValueError("TrOCR only supports English input.")
         results = _recognize_lines_trocr(work, _group_chunks(detections),
                                          trocr_model, num_beams, white_bg)
         text = postprocess_text("\n".join(t for _, t, _ in results), spell_correct)

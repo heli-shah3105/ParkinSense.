@@ -79,10 +79,15 @@ CORE_ENGLISH_WORDS = {
     "out", "off", "of", "and", "but", "or", "so", "if", "because", "as", "than",
     "when", "where", "why", "how", "while", "though", "although", "since", "until",
     # Tech, Speech & Testing Words
-    "mic", "microphone", "audio", "sound", "voice", "speech", "text", "words", "sentence",
-    "language", "system", "program", "computer", "model", "phone", "device", "screen",
-    "volume", "clear", "clearly", "loud", "quiet", "fast", "slow", "speed", "accuracy",
-    "real", "time", "life", "delay", "lag", "seconds", "minute", "hour", "project", "demo",
+    "mic", "microphone", "audio", "sound", "voice", "speech", "text", "word", "words", "sentence",
+    "sentences", "language", "system", "program", "computer", "model", "phone", "device", "screen",
+    "volume", "clear", "clearly", "loud", "quiet", "fast", "slow", "speed", "accuracy", "accurate",
+    "real", "time", "life", "delay", "lag", "second", "seconds", "minute", "minutes", "hour", "hours",
+    "project", "demo", "live", "sample", "upload", "name", "call", "called", "home", "house",
+    "family", "friend", "friends", "weather", "rain", "sun", "drive", "car", "bus", "train",
+    "book", "paper", "pen", "write", "wrote", "note", "notes", "list", "check", "update",
+    "schedule", "appointment", "appointments", "therapy", "physical", "exercise", "exercises",
+    "better", "worse", "today", "evening", "medication", "medications", "pill", "pills", "glass",
     # Everyday / Clinical / Needs
     "yes", "yeah", "yep", "no", "nope", "nah", "please", "thanks", "thank", "welcome",
     "hello", "hi", "hey", "goodbye", "bye", "okay", "ok", "fine", "good", "great", "well",
@@ -155,6 +160,12 @@ class DysarthricLexiconDecoder:
         self.vocabulary: Set[str] = set()
         self.word_frequencies: Dict[str, float] = {}
         self.multi_word_phrases: List[str] = MULTI_WORD_PHRASES.copy()
+        self.spellchecker = None
+        try:
+            from spellchecker import SpellChecker
+            self.spellchecker = SpellChecker()
+        except Exception:
+            self.spellchecker = None
 
         self._build_lexicon()
 
@@ -194,20 +205,40 @@ class DysarthricLexiconDecoder:
             self.vocabulary.add(w)
             self.word_frequencies[w] = self.word_frequencies.get(w, 0.0) + weight
 
+    def is_known_english_word(self, token: str) -> bool:
+        """Return True if token is in our clinical vocabulary or standard English dictionary."""
+        t = token.strip().lower()
+        if not t:
+            return False
+        if t in self.vocabulary:
+            return True
+        if self.spellchecker is not None and t in self.spellchecker:
+            return True
+        return False
+
+    def known_word_ratio(self, text: str) -> float:
+        """Compute fraction of tokens in text that are valid English/clinical words."""
+        tokens = [re.sub(r"[^a-z']", "", t.lower()) for t in (text or "").split()]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            return 0.0
+        known = sum(1 for t in tokens if self.is_known_english_word(t))
+        return known / len(tokens)
+
     def correct_word(self, raw_token: str, confidence: float = 1.0) -> str:
         """
         Intelligently correct a single token:
-        1. If already in vocabulary, preserve it.
+        1. If already a valid English or clinical word, preserve it untouched.
         2. If a known dysarthric distortion, map it.
-        3. If acoustic model confidence >= 0.70, trust the acoustic prediction.
-        4. If confidence is low, search for close phonetic match within edit distance.
+        3. If acoustic model confidence >= 0.72, trust the acoustic prediction.
+        4. If confidence is low, try standard English spell correction and close clinical lexicon match.
         """
         token = raw_token.strip().lower()
         if not token:
             return token
 
-        # Exact vocabulary match -> preserve directly
-        if token in self.vocabulary:
+        # Exact vocabulary or standard English dictionary match -> preserve directly
+        if self.is_known_english_word(token):
             return token
 
         # Known dysarthric phoneme distortion pattern
@@ -215,14 +246,22 @@ class DysarthricLexiconDecoder:
             return DYSARTHRIC_DISTORTIONS[token]
 
         # If acoustic model is confident in what it heard, do not override
-        if confidence >= 0.70:
+        if confidence >= 0.72:
             return token
 
         # Single/two char tokens should not be aggressively rewritten
         if len(token) <= 2:
             return token
 
+        # Try standard English dictionary correction first for near-miss CTC typos
         max_dist = 1 if len(token) <= 4 else 2
+        if self.spellchecker is not None:
+            try:
+                cand = self.spellchecker.correction(token)
+                if cand and cand != token and damerau_levenshtein(token, cand) <= max_dist:
+                    return cand
+            except Exception:
+                pass
 
         best_candidate = token
         best_score = float("inf")
@@ -245,7 +284,7 @@ class DysarthricLexiconDecoder:
                     best_candidate = candidate
 
         # Only accept correction if phonetic score is convincingly high
-        if best_score <= 1.3:
+        if best_score <= 1.15:
             return best_candidate
 
         return token

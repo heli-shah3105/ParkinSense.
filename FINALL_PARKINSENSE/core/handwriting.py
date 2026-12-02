@@ -14,7 +14,16 @@ Glue-code functions (the signatures the lead's app.py will call):
 import io
 from pathlib import Path
 
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 import numpy as np
 
 # --------------------------------------------------------------------------
@@ -22,45 +31,69 @@ import numpy as np
 # --------------------------------------------------------------------------
 def load_image(path) -> np.ndarray:
     """Read an image from disk (handles unicode paths on Windows and composites alpha)."""
-    data = np.fromfile(str(path), dtype=np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise ValueError(f"Could not read image: {path}")
-    if img.ndim == 3 and img.shape[2] == 4:
-        b, g, r, a = cv2.split(img)
-        alpha = a.astype(float) / 255.0
-        white = np.ones_like(b, dtype=float) * 255.0
-        b = (b.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        g = (g.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        r = (r.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        img = cv2.merge([b, g, r])
-    elif img.ndim == 2:
-        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    return img
+    if cv2 is not None:
+        try:
+            data = np.fromfile(str(path), dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+            if img is not None:
+                if img.ndim == 3 and img.shape[2] == 4:
+                    b, g, r, a = cv2.split(img)
+                    alpha = a.astype(float) / 255.0
+                    white = np.ones_like(b, dtype=float) * 255.0
+                    b = (b.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    g = (g.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    r = (r.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    return cv2.merge([b, g, r])
+                elif img.ndim == 2:
+                    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                return img
+        except Exception:
+            pass
+
+    if Image is not None:
+        pil_img = Image.open(str(path)).convert("RGB")
+        # RGB to BGR
+        return np.array(pil_img)[:, :, ::-1]
+
+    raise ValueError(f"Could not read image: {path} (Install opencv-python or pillow)")
 
 
 def load_image_from_bytes(raw: bytes) -> np.ndarray:
     """Read an image from raw bytes, compositing alpha channels onto a clean white canvas."""
-    img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise ValueError("Could not decode image — is it a valid png/jpg?")
-    if img.ndim == 3 and img.shape[2] == 4:
-        b, g, r, a = cv2.split(img)
-        alpha = a.astype(float) / 255.0
-        white = np.ones_like(b, dtype=float) * 255.0
-        b = (b.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        g = (g.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        r = (r.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
-        img = cv2.merge([b, g, r])
-    elif img.ndim == 2:
-        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    return img
+    if cv2 is not None:
+        try:
+            img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            if img is not None:
+                if img.ndim == 3 and img.shape[2] == 4:
+                    b, g, r, a = cv2.split(img)
+                    alpha = a.astype(float) / 255.0
+                    white = np.ones_like(b, dtype=float) * 255.0
+                    b = (b.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    g = (g.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    r = (r.astype(float) * alpha + white * (1.0 - alpha)).astype(np.uint8)
+                    return cv2.merge([b, g, r])
+                elif img.ndim == 2:
+                    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                return img
+        except Exception:
+            pass
+
+    if Image is not None:
+        pil_img = Image.open(io.BytesIO(raw)).convert("RGB")
+        return np.array(pil_img)[:, :, ::-1]
+
+    raise ValueError("Could not decode image — is it a valid png/jpg?")
 
 
 # --------------------------------------------------------------------------
 # 2. Preprocessing — gives shaky handwriting its best chance
 # --------------------------------------------------------------------------
 def preprocess(img_bgr: np.ndarray) -> np.ndarray:
+    if cv2 is None:
+        if img_bgr.ndim == 3:
+            return (0.114 * img_bgr[:, :, 0] + 0.587 * img_bgr[:, :, 1] + 0.299 * img_bgr[:, :, 2]).astype(np.uint8)
+        return img_bgr
+
     h, w = img_bgr.shape[:2]
 
     # Cap resolution — huge phone photos are slow and add noise
@@ -78,11 +111,17 @@ def preprocess(img_bgr: np.ndarray) -> np.ndarray:
         return gray
 
     # Smooth pen jitter, paper texture, photo grain for scanned photos
-    gray = cv2.fastNlMeansDenoising(gray, h=12)
+    try:
+        gray = cv2.fastNlMeansDenoising(gray, h=12)
+    except Exception:
+        pass
 
     # Darken faint strokes, flatten bad lighting
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray = clahe.apply(gray)
+    try:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+    except Exception:
+        pass
 
     return gray
 
@@ -154,8 +193,11 @@ def _get_trocr(model_name="microsoft/trocr-base-handwritten"):
 
 def _white_background(gray):
     """Otsu binarization: ink -> black, paper -> clean white (kills shadows)."""
-    _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return bw
+    if cv2 is not None:
+        _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return bw
+    thresh = float(np.mean(gray))
+    return np.where(gray > thresh, 255, 0).astype(np.uint8)
 
 
 def _group_chunks(results):
@@ -205,7 +247,12 @@ def _recognize_lines_trocr(work, chunk_boxes,
     proc, model = _get_trocr(model_name)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
-    src = work if work.ndim == 2 else cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+    if work.ndim == 2:
+        src = work
+    elif cv2 is not None:
+        src = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+    else:
+        src = (0.114 * work[:, :, 0] + 0.587 * work[:, :, 1] + 0.299 * work[:, :, 2]).astype(np.uint8)
 
     out = []
     for (x0, y0, x1, y1) in chunk_boxes:
@@ -218,7 +265,10 @@ def _recognize_lines_trocr(work, chunk_boxes,
             continue
         if white_bg:
             crop = _white_background(crop)
-        rgb = cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
+        if cv2 is not None:
+            rgb = cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
+        else:
+            rgb = np.stack([crop, crop, crop], axis=-1)
         px = proc(images=rgb, return_tensors="pt").pixel_values.to(device)
         with torch.inference_mode():
             gen = model.generate(px, num_beams=num_beams, max_new_tokens=128,
@@ -330,7 +380,12 @@ def analyze(img_bgr, languages=("en",), enhance=True, gpu=False,
             engine="easyocr", trocr_model="microsoft/trocr-base-handwritten",
             num_beams=5, white_bg=True, spell_correct=True):
     """Run the full OCR pipeline on an image array with dual-pass thresholding & resilient fallback."""
-    work = preprocess(img_bgr) if enhance else cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    if enhance:
+        work = preprocess(img_bgr)
+    elif cv2 is not None:
+        work = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        work = (0.114 * img_bgr[:, :, 0] + 0.587 * img_bgr[:, :, 1] + 0.299 * img_bgr[:, :, 2]).astype(np.uint8) if img_bgr.ndim == 3 else img_bgr
     reader = get_reader(languages, gpu=gpu)
 
     # Pass 1: detect text
@@ -338,7 +393,7 @@ def analyze(img_bgr, languages=("en",), enhance=True, gpu=False,
 
     # Pass 2: if no text found, try Otsu thresholding
     if not detections:
-        _, binary = cv2.threshold(work, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        binary = _white_background(work)
         detections = reader.readtext(binary, detail=1, paragraph=False)
         if detections:
             work = binary

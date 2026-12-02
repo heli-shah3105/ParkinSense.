@@ -126,6 +126,7 @@ class DysarthricSpeechTranscriber:
 
         self.current_adapter_name = "base_model"
         self.current_adapter_path = None
+        self._adapter_cache: Dict[str, object] = {}
         self.model = self.base_model
 
         # Determine and load best available adapter
@@ -165,12 +166,33 @@ class DysarthricSpeechTranscriber:
 
         return None
 
-    def _load_adapter(self, adapter_path: str):
-        """Load a LoRA adapter on top of the base model."""
+    def _create_clean_base_model(self):
+        """Clone base_model in memory (avoids deepcopy weight_norm issues and network calls)."""
         try:
-            logger.info(f"Loading adapter weights from: {adapter_path}")
-            self.model = PeftModel.from_pretrained(self.base_model, adapter_path)
-            self.model.eval()
+            m = Wav2Vec2ForCTC(self.base_model.config)
+            m.load_state_dict(self.base_model.state_dict(), strict=True)
+            m.eval()
+            return m
+        except Exception:
+            try:
+                m = Wav2Vec2ForCTC.from_pretrained(BASE_MODEL_NAME, local_files_only=True)
+            except Exception:
+                m = Wav2Vec2ForCTC.from_pretrained(BASE_MODEL_NAME)
+            m.eval()
+            return m
+
+    def _load_adapter(self, adapter_path: str):
+        """Load a LoRA adapter onto an isolated base model copy (caching for fast switching)."""
+        try:
+            if adapter_path in self._adapter_cache:
+                self.model = self._adapter_cache[adapter_path]
+            else:
+                logger.info(f"Loading adapter weights from: {adapter_path}")
+                host_model = self._create_clean_base_model()
+                peft_model = PeftModel.from_pretrained(host_model, adapter_path)
+                peft_model.eval()
+                self._adapter_cache[adapter_path] = peft_model
+                self.model = peft_model
             self.current_adapter_path = adapter_path
             self.current_adapter_name = os.path.basename(adapter_path.rstrip("/\\"))
             logger.info(f"[OK] Active adapter set to: {self.current_adapter_name}")
@@ -188,9 +210,13 @@ class DysarthricSpeechTranscriber:
         if speaker_id == "__base__" or adapter_path == "__base__":
             logger.info("Switching to Base Wav2Vec2 Model (No Adapter)")
             self.model = self.base_model
+            self.model.to(self.device)
             self.current_adapter_name = "base_model"
             self.current_adapter_path = None
             return
+
+        if speaker_id == "__auto__":
+            speaker_id = None
 
         target_path = adapter_path or self._resolve_adapter_path(speaker_id)
         if target_path and target_path != self.current_adapter_path:
@@ -199,6 +225,7 @@ class DysarthricSpeechTranscriber:
         elif not target_path:
             logger.info("Reverting to base model (no adapter)")
             self.model = self.base_model
+            self.model.to(self.device)
             self.current_adapter_name = "base_model"
             self.current_adapter_path = None
 
@@ -263,16 +290,55 @@ class DysarthricSpeechTranscriber:
         except Exception:
             pass
 
-        # 3. Clamped RMS volume normalization (-20 dBFS target) (< 1ms)
-        rms = np.sqrt(np.mean(audio ** 2))
-        if rms > 1e-6:
-            target_rms = 10.0 ** (NORMALIZE_TARGET_DB / 20.0)  # ~0.10 (-20 dBFS)
-            gain = target_rms / rms
-            max_gain_linear = 10.0 ** (MAX_NORMALIZATION_GAIN_DB / 20.0)  # ~15.8x (+24 dB max boost)
+        # 3. Energy-based silence trimming & soft noise gate (matches training preprocessing)
+        active_samples = audio
+        frame_len = int(0.020 * SAMPLE_RATE)   # 20ms
+        hop_len = int(0.010 * SAMPLE_RATE)     # 10ms
+        if len(audio) > frame_len * 4:
+            n_frames = (len(audio) - frame_len) // hop_len + 1
+            frames = np.lib.stride_tricks.sliding_window_view(audio, frame_len)[::hop_len]
+            frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+            ref_rms = float(np.percentile(frame_rms, 95)) if len(frame_rms) else 0.0
+            if ref_rms > 1e-5:
+                noise_floor = float(np.percentile(frame_rms, 15))
+                speech_thresh = max(noise_floor * 2.5, ref_rms * 0.05, 1e-4)
+                active_idx = np.where(frame_rms >= speech_thresh)[0]
+                if len(active_idx) > 0:
+                    pad_samples = int(0.180 * SAMPLE_RATE)  # 180ms consonant safety pad
+                    start_samp = max(0, int(active_idx[0]) * hop_len - pad_samples)
+                    end_samp = min(len(audio), int(active_idx[-1]) * hop_len + frame_len + pad_samples)
+                    if (end_samp - start_samp) >= int(0.30 * SAMPLE_RATE):
+                        audio = audio[start_samp:end_samp]
+
+                    # Recompute soft gate on trimmed audio so mid-utterance pauses don't hallucinate
+                    if len(audio) > frame_len * 2:
+                        sub_frames = np.lib.stride_tricks.sliding_window_view(audio, frame_len)[::hop_len]
+                        sub_rms = np.sqrt(np.mean(sub_frames ** 2, axis=1))
+                        gate_thresh = max(noise_floor * 1.6, float(np.percentile(sub_rms, 95)) * 0.03)
+                        active_frames = sub_rms >= gate_thresh
+                        if np.any(active_frames):
+                            sample_gain = np.full(len(audio), 0.30, dtype=np.float32)
+                            for fi, is_act in enumerate(active_frames):
+                                if is_act:
+                                    s0 = max(0, fi * hop_len - int(0.04 * SAMPLE_RATE))
+                                    s1 = min(len(audio), fi * hop_len + frame_len + int(0.04 * SAMPLE_RATE))
+                                    sample_gain[s0:s1] = 1.0
+                            audio = audio * sample_gain
+                            active_samples = audio[sample_gain > 0.5]
+
+        # 4. Speech-only RMS volume normalization (-18 dBFS target, peak-safe)
+        speech_rms = float(np.sqrt(np.mean(active_samples ** 2))) if len(active_samples) > 0 else float(np.sqrt(np.mean(audio ** 2)))
+        if speech_rms > 1e-6:
+            target_rms = 10.0 ** (-18.0 / 20.0)  # ~0.126 (-18 dBFS)
+            gain = target_rms / speech_rms
+            max_gain_linear = 10.0 ** (MAX_NORMALIZATION_GAIN_DB / 20.0)
             gain = min(gain, max_gain_linear)
+            peak = float(np.max(np.abs(audio)))
+            if peak * gain > 0.95:
+                gain = 0.95 / max(peak, 1e-6)
             audio = audio * gain
 
-        # 4. Clip to [-1.0, 1.0] to prevent digital clipping
+        # 5. Clip to [-1.0, 1.0] to prevent digital clipping
         audio = np.clip(audio, -1.0, 1.0)
 
         return audio
@@ -367,30 +433,13 @@ class DysarthricSpeechTranscriber:
             "lexicon_applied": (use_lexicon and final_transcription != raw_transcription),
         }
 
-    def transcribe_with_timestamps(
+    def _decode_logits_with_timestamps(
         self,
-        audio_input: Union[str, Path, np.ndarray, torch.Tensor],
-        sample_rate: Optional[int] = None,
+        logits: torch.Tensor,
+        duration_sec: float,
         use_lexicon: bool = ENABLE_LEXICON_RESCORING,
     ) -> Dict:
-        """
-        Transcribe speech and return word-level timestamps and confidences.
-        Crucial for clinical speech pathology analysis (rate, pauses, prolongations).
-        """
-        audio = self._prepare_audio(audio_input, sr=sample_rate)
-        duration_sec = len(audio) / SAMPLE_RATE
-
-        inputs = self.processor(
-            audio,
-            sampling_rate=SAMPLE_RATE,
-            return_tensors="pt",
-            padding=True,
-        )
-        input_values = inputs.input_values.to(self.device)
-
-        with torch.no_grad():
-            logits = self.model(input_values).logits
-
+        """Decode CTC logits into text, word timestamps, and token confidences."""
         probs = torch.softmax(logits, dim=-1)[0]
         predicted_ids = torch.argmax(probs, dim=-1).cpu().numpy()
         tokens = self.processor.tokenizer.convert_ids_to_tokens(predicted_ids)
@@ -427,11 +476,9 @@ class DysarthricSpeechTranscriber:
                 prev_token = "|"
                 continue
 
-            # Non-blank character token
             if current_word_start is None:
                 current_word_start = frame_time
 
-            # CTC collapse: identical consecutive frames represent the same phoneme
             if token == prev_token and current_word_char_probs:
                 current_word_char_probs[-1] = max(current_word_char_probs[-1], frame_prob)
             else:
@@ -440,7 +487,6 @@ class DysarthricSpeechTranscriber:
 
             prev_token = token
 
-        # Flush trailing word
         if current_word_chars:
             word_str = "".join(current_word_chars).lower()
             words.append({
@@ -452,7 +498,6 @@ class DysarthricSpeechTranscriber:
 
         raw_text = " ".join(w["word"] for w in words)
 
-        # Apply Dysarthric Lexicon Decoder to words & timestamps
         if use_lexicon and self.lexicon_decoder is not None:
             corrected_words = self.lexicon_decoder.decode_word_timestamps(words)
             final_text = " ".join(w["word"] for w in corrected_words)
@@ -474,6 +519,75 @@ class DysarthricSpeechTranscriber:
             "adapter_used": self.current_adapter_name,
             "lexicon_applied": (use_lexicon and final_text != raw_text),
         }
+
+    def _score_candidate(self, res: Dict) -> float:
+        """Rank adaptive transcription candidates using valid English coverage & confidence."""
+        text = (res.get("transcription") or "").strip()
+        if not text:
+            return -1.0
+        conf = float(res.get("confidence") or 0.0)
+        if self.lexicon_decoder is not None and hasattr(self.lexicon_decoder, "known_word_ratio"):
+            valid_ratio = self.lexicon_decoder.known_word_ratio(text)
+        else:
+            valid_ratio = 0.5
+        word_count = len(text.split())
+        length_bonus = min(0.1, word_count * 0.015)
+        return valid_ratio * 0.60 + conf * 0.35 + length_bonus
+
+    def transcribe_with_timestamps(
+        self,
+        audio_input: Union[str, Path, np.ndarray, torch.Tensor],
+        sample_rate: Optional[int] = None,
+        use_lexicon: bool = ENABLE_LEXICON_RESCORING,
+        speaker_id: Optional[str] = None,
+    ) -> Dict:
+        """
+        Transcribe speech and return word-level timestamps and confidences.
+        Supports speaker_id='__auto__' to compare Base Wav2Vec2 and Generalized LoRA Adapter
+        and return the highest-scoring English transcription.
+        """
+        audio = self._prepare_audio(audio_input, sr=sample_rate)
+        duration_sec = len(audio) / SAMPLE_RATE
+
+        inputs = self.processor(
+            audio,
+            sampling_rate=SAMPLE_RATE,
+            return_tensors="pt",
+            padding=True,
+        )
+        input_values = inputs.input_values.to(self.device)
+
+        if speaker_id == "__auto__":
+            candidates = []
+            gen_path = os.path.join(ADAPTER_DIR, "generalized_adapter")
+
+            # Candidate 1: Base Wav2Vec2-base-960h
+            self.switch_adapter(speaker_id="__base__")
+            with torch.no_grad():
+                base_logits = self.model(input_values).logits
+            base_res = self._decode_logits_with_timestamps(base_logits, duration_sec, use_lexicon=use_lexicon)
+            base_res["adapter_used"] = "base_model (auto)"
+            candidates.append(base_res)
+
+            # Candidate 2: Generalized Dysarthric LoRA Adapter
+            if os.path.exists(gen_path):
+                self.switch_adapter(adapter_path=gen_path)
+                with torch.no_grad():
+                    lora_logits = self.model(input_values).logits
+                lora_res = self._decode_logits_with_timestamps(lora_logits, duration_sec, use_lexicon=use_lexicon)
+                lora_res["adapter_used"] = "generalized_adapter (auto)"
+                candidates.append(lora_res)
+
+            best = max(candidates, key=self._score_candidate)
+            return best
+
+        if speaker_id:
+            self.switch_adapter(speaker_id=speaker_id)
+
+        with torch.no_grad():
+            logits = self.model(input_values).logits
+
+        return self._decode_logits_with_timestamps(logits, duration_sec, use_lexicon=use_lexicon)
 
     def transcribe_batch(
         self,
