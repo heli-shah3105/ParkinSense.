@@ -184,8 +184,12 @@ MAX_CHUNK_ASPECT = 8.0
 def _get_trocr(model_name="microsoft/trocr-base-handwritten"):
     if model_name not in _TROCR:
         from transformers import TrOCRProcessor, VisionEncoderDecoderModel
-        proc = TrOCRProcessor.from_pretrained(model_name)
-        model = VisionEncoderDecoderModel.from_pretrained(model_name)
+        try:
+            proc = TrOCRProcessor.from_pretrained(model_name, local_files_only=True)
+            model = VisionEncoderDecoderModel.from_pretrained(model_name, local_files_only=True)
+        except Exception:
+            proc = TrOCRProcessor.from_pretrained(model_name)
+            model = VisionEncoderDecoderModel.from_pretrained(model_name)
         model.eval()
         _TROCR[model_name] = (proc, model)
     return _TROCR[model_name]
@@ -240,6 +244,114 @@ def _group_chunks(results):
     return chunks
 
 
+def _split_wide_box(bw_inv, x0, y0, x1, y1, max_aspect=MAX_CHUNK_ASPECT):
+    """Split an overly wide line bbox into segments <= max_aspect along low-ink columns."""
+    h = max(1, y1 - y0)
+    max_w = max(int(h * max_aspect), 64)
+    if (x1 - x0) <= max_w:
+        return [(x0, y0, x1, y1)]
+
+    col_sum = (bw_inv[y0:y1, x0:x1] > 0).sum(axis=0)
+    parts = []
+    cur_start = x0
+    while (x1 - cur_start) > max_w:
+        search_lo = cur_start - x0 + int(max_w * 0.55)
+        search_hi = min(x1 - x0, cur_start - x0 + max_w)
+        if search_hi <= search_lo + 2:
+            split_x = cur_start + max_w
+        else:
+            rel_idx = int(np.argmin(col_sum[search_lo:search_hi]))
+            split_x = x0 + search_lo + rel_idx
+        if split_x <= cur_start + 16:
+            split_x = min(x1, cur_start + max_w)
+        parts.append((cur_start, y0, split_x, y1))
+        cur_start = split_x
+    if cur_start < x1:
+        parts.append((cur_start, y0, x1, y1))
+    return parts
+
+
+def _segment_lines_cv(work):
+    """Pure OpenCV/NumPy line & chunk segmenter so TrOCR works without EasyOCR."""
+    if work.ndim == 2:
+        src = work
+    elif cv2 is not None:
+        src = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+    else:
+        src = (0.114 * work[:, :, 0] + 0.587 * work[:, :, 1] + 0.299 * work[:, :, 2]).astype(np.uint8)
+
+    if src.size == 0 or (int(src.max()) - int(src.min())) < 25:
+        return []
+
+    if cv2 is not None:
+        _, bw_inv = cv2.threshold(src, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        if np.count_nonzero(bw_inv) > bw_inv.size * 0.55:
+            bw_inv = cv2.bitwise_not(bw_inv)
+        if np.count_nonzero(bw_inv) < 12:
+            return []
+
+        kx = max(14, min(src.shape[1] // 16, 48))
+        ky = max(3, min(src.shape[0] // 140, 7))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
+        dilated = cv2.dilate(bw_inv, kernel, iterations=1)
+        contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        items = []
+        for cnt in contours:
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            if bw < 6 or bh < 6:
+                continue
+            if np.count_nonzero(bw_inv[y:y + bh, x:x + bw]) < 8:
+                continue
+            items.append({
+                "x0": x, "x1": x + bw, "y0": y, "y1": y + bh,
+                "yc": y + bh / 2.0, "h": float(bh),
+            })
+
+        if not items:
+            ys, xs = np.where(bw_inv > 0)
+            if ys.size < 12:
+                return []
+            return _split_wide_box(bw_inv, int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+        med_h = sorted(it["h"] for it in items)[len(items) // 2] or 20.0
+        items.sort(key=lambda it: it["yc"])
+        lines = [[items[0]]]
+        for it in items[1:]:
+            if abs(it["yc"] - lines[-1][-1]["yc"]) <= med_h * 0.75:
+                lines[-1].append(it)
+            else:
+                lines.append([it])
+
+        chunks = []
+        for ln in lines:
+            ln.sort(key=lambda it: it["x0"])
+            y0 = int(min(it["y0"] for it in ln))
+            y1 = int(max(it["y1"] for it in ln))
+            h = max(1.0, y1 - y0)
+            cur_x0, cur_x1 = ln[0]["x0"], ln[0]["x1"]
+            merged = []
+            for box in ln[1:]:
+                if (box["x1"] - cur_x0) / h > MAX_CHUNK_ASPECT and (cur_x1 - cur_x0) >= h * 2.0:
+                    merged.append((int(cur_x0), y0, int(cur_x1), y1))
+                    cur_x0, cur_x1 = box["x0"], box["x1"]
+                else:
+                    cur_x1 = max(cur_x1, box["x1"])
+            merged.append((int(cur_x0), y0, int(cur_x1), y1))
+            for bx0, by0, bx1, by1 in merged:
+                chunks.extend(_split_wide_box(bw_inv, bx0, by0, bx1, by1))
+        return chunks
+
+    thresh = (float(src.min()) + float(src.max())) / 2.0
+    bw_inv = np.where(src < thresh, 255, 0).astype(np.uint8)
+    if np.count_nonzero(bw_inv) > bw_inv.size * 0.55:
+        bw_inv = 255 - bw_inv
+    ys, xs = np.where(bw_inv > 0)
+    if ys.size < 12:
+        return []
+    return _split_wide_box(bw_inv, int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
 def _recognize_lines_trocr(work, chunk_boxes,
                            model_name="microsoft/trocr-base-handwritten",
                            num_beams=5, white_bg=True):
@@ -256,12 +368,12 @@ def _recognize_lines_trocr(work, chunk_boxes,
 
     out = []
     for (x0, y0, x1, y1) in chunk_boxes:
-        pad_y = max(8, int(0.4 * (y1 - y0)))
-        pad_x = max(8, int(0.15 * (y1 - y0)))
+        pad_y = max(10, int(0.4 * (y1 - y0)))
+        pad_x = max(12, int(0.18 * (y1 - y0)))
         ya, yb = max(0, y0 - pad_y), min(src.shape[0], y1 + pad_y)
         xa, xb = max(0, x0 - pad_x), min(src.shape[1], x1 + pad_x)
         crop = src[ya:yb, xa:xb]
-        if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 20:
+        if crop.size == 0 or crop.shape[0] < 6 or crop.shape[1] < 8:
             continue
         if white_bg:
             crop = _white_background(crop)
@@ -386,29 +498,46 @@ def analyze(img_bgr, languages=("en",), enhance=True, gpu=False,
         work = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     else:
         work = (0.114 * img_bgr[:, :, 0] + 0.587 * img_bgr[:, :, 1] + 0.299 * img_bgr[:, :, 2]).astype(np.uint8) if img_bgr.ndim == 3 else img_bgr
-    reader = get_reader(languages, gpu=gpu)
 
-    # Pass 1: detect text
-    detections = reader.readtext(work, detail=1, paragraph=False)
-
-    # Pass 2: if no text found, try Otsu thresholding
-    if not detections:
-        binary = _white_background(work)
-        detections = reader.readtext(binary, detail=1, paragraph=False)
-        if detections:
-            work = binary
+    detections = []
+    reader_err = None
+    try:
+        reader = get_reader(languages, gpu=gpu)
+        # Pass 1: detect text
+        detections = reader.readtext(work, detail=1, paragraph=False)
+        # Pass 2: if no text found, try Otsu thresholding
+        if not detections:
+            binary = _white_background(work)
+            detections = reader.readtext(binary, detail=1, paragraph=False)
+            if detections:
+                work = binary
+    except Exception as e:
+        reader_err = e
 
     if engine == "trocr" and len(languages) == 1 and languages[0] == "en":
+        trocr_err = None
         try:
-            chunks = _group_chunks(detections)
-            if chunks:
-                results = _recognize_lines_trocr(work, chunks, trocr_model, num_beams, white_bg)
-                trocr_text = postprocess_text("\n".join(t for _, t, _ in results), spell_correct)
-                if trocr_text.strip():
-                    return work, results, trocr_text
-        except Exception:
-            # Fall through to EasyOCR if TrOCR fails
-            pass
+            chunks = _group_chunks(detections) if detections else []
+            if not chunks:
+                chunks = _segment_lines_cv(work)
+                if not chunks:
+                    binary = _white_background(work)
+                    chunks = _segment_lines_cv(binary)
+                    if chunks:
+                        work = binary
+            if not chunks:
+                return work, [], ""
+            results = _recognize_lines_trocr(work, chunks, trocr_model, num_beams, white_bg)
+            trocr_text = postprocess_text("\n".join(t for _, t, _ in results), spell_correct)
+            if trocr_text.strip() or not detections:
+                return work, results, trocr_text
+        except Exception as e:
+            trocr_err = e
+            if not detections:
+                raise RuntimeError(f"TrOCR failed ({trocr_err})" + (f"; EasyOCR unavailable ({reader_err})" if reader_err else "")) from e
+
+    if reader_err is not None and not detections:
+        raise RuntimeError(f"EasyOCR unavailable: {reader_err}") from reader_err
 
     results = detections
     text = _detections_to_text(detections)

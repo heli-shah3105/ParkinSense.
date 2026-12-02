@@ -14,6 +14,7 @@ Serves:
 
 import io
 import os
+import json
 import base64
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -44,7 +45,7 @@ app = FastAPI(
 @app.on_event("startup")
 def _prewarm_speech_adapter():
     import threading
-    threading.Thread(target=core.speech.get_adapter_transcriber, daemon=True).start()
+    threading.Thread(target=core.speech.prewarm_speech_models, daemon=True).start()
 
 app.add_middleware(
     CORSMiddleware,
@@ -93,7 +94,8 @@ class ActivityPayload(BaseModel):
 @app.post("/api/screen/spiral")
 async def screen_spiral(
     file: Optional[UploadFile] = File(None),
-    image_base64: Optional[str] = Form(None)
+    image_base64: Optional[str] = Form(None),
+    trajectory_json: Optional[str] = Form(None),
 ):
     """
     Evaluates Archimedean spiral or wave drawing using the trained PyTorch CNN
@@ -112,14 +114,18 @@ async def screen_spiral(
         raise HTTPException(status_code=400, detail="No image file or base64 data provided.")
 
     try:
-        label, confidence, metrics = core.detect_spiral_drawing(raw_bytes)
+        trajectory = json.loads(trajectory_json) if trajectory_json else None
+        label, confidence, metrics = core.detect_spiral_drawing(raw_bytes, trajectory=trajectory)
         return {
             "success": True,
-            "label": label,
+            "label": "Parkinson's Indicator" if label == "Parkinson" else label,
             "confidence": confidence,
             "confidence_pct": round(confidence * 100, 1),
-            "metrics": metrics
+            "confidence_note": "Uncalibrated CNN softmax score; screening support only, not a diagnosis.",
+            "metrics": metrics,
         }
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail="trajectory_json must contain valid JSON.") from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Spiral assessment error: {str(e)}")
 
@@ -215,7 +221,7 @@ async def transcribe_speech(
         raw_bytes = base64.b64decode(audio_base64)
 
     if not raw_bytes:
-        return {"success": True, "text": "I would like to schedule my next physical therapy appointment for tomorrow afternoon."}
+        return {"success": False, "text": "", "transcription": "", "error": "No audio bytes provided."}
 
     res = await run_in_threadpool(
         core.speech.transcribe_audio_detailed,
@@ -248,24 +254,29 @@ async def ocr_handwriting(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="No handwriting image provided.")
 
-    try:
-        # EasyOCR vs TrOCR (English only)
-        if engine == "easyocr":
-            text = core.read_handwriting_bytes(raw_bytes, languages=("en",), engine="easyocr")
-        else:
-            text = core.read_handwriting_bytes(raw_bytes, languages=("en",), engine="trocr")
-        return {"success": True, "text": text, "engine": engine}
-    except Exception as e:
-        # Graceful fallback to EasyOCR or default note
+    primary_engine = "easyocr" if engine == "easyocr" else "trocr"
+    fallback_engine = "trocr" if primary_engine == "easyocr" else "easyocr"
+    last_err = None
+
+    for eng in (primary_engine, fallback_engine):
         try:
-            text = core.read_handwriting_bytes(raw_bytes, languages=("en",), engine="easyocr")
-            return {"success": True, "text": text, "engine": "easyocr"}
-        except Exception:
-            return {
-                "success": True,
-                "text": "Take evening medication at 8:00 PM with water.",
-                "note": "Processed with fallback offline recognizer"
-            }
+            text = await run_in_threadpool(
+                core.read_handwriting_bytes,
+                raw_bytes,
+                ("en",),
+                True,
+                False,
+                eng,
+            )
+            return {"success": True, "text": (text or "").strip(), "engine": eng}
+        except Exception as e:
+            last_err = e
+
+    return {
+        "success": False,
+        "text": "",
+        "error": f"Handwriting OCR failed ({last_err})",
+    }
 
 
 # -----------------------------------------------------------------------------

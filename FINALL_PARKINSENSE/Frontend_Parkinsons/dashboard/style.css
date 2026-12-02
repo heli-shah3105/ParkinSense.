@@ -1095,3 +1095,25 @@ body {
     display: block;
   }
 }
+
+@media print {
+  body {
+    background: #fff;
+  }
+
+  #sidebar,
+  #toast-container,
+  #activity-details-modal,
+  #view-reports .btn-primary-action {
+    display: none !important;
+  }
+
+  .page-view {
+    display: none !important;
+  }
+
+  #view-reports {
+    display: block !important;
+    padding: 0;
+  }
+}

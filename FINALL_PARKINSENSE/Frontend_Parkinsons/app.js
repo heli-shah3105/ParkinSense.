@@ -627,6 +627,13 @@ async function resampleSpeechAudioTo16k(buffer, sampleRate) {
 }
 
 function encodeSpeechWAV(samples, sampleRate) {
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = Math.abs(samples[i]);
+    if (a > peak) peak = a;
+  }
+  const scale = peak > 1e-4 && peak < 0.25 ? Math.min(8.0, 0.7 / peak) : 1.0;
+
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   const writeStr = (offset, str) => {
@@ -647,7 +654,7 @@ function encodeSpeechWAV(samples, sampleRate) {
   view.setUint32(40, samples.length * 2, true);
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
+    const s = Math.max(-1, Math.min(1, samples[i] * scale));
     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
     offset += 2;
   }
@@ -662,7 +669,7 @@ async function loadSpeechModuleMetadata() {
       const select = document.getElementById('speech-adapter-select');
       if (select) {
         select.innerHTML = `
-          <option value="__auto__" selected>Auto (Best Accuracy: Dysarthric + Base)</option>
+          <option value="__auto__" selected>Auto (Best Accuracy: Adaptive Whisper + Dysarthric LoRA)</option>
           <option value="">Generalized Dysarthric Adapter (LoRA)</option>
           <option value="__base__">Standard English Speech (Base Model)</option>
         `;
@@ -726,27 +733,49 @@ async function toggleSpeechRecording() {
 
   if (!isRecording) {
     try {
-      speechMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-      });
+      try {
+        speechMicStream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true }
+        });
+      } catch (_constraintErr) {
+        speechMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       speechPcmBuffers = [];
       speechRecordingLength = 0;
       audioChunks = [];
+      let latestMicRms = 0;
 
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (AudioContextClass) {
         speechAudioCtx = new AudioContextClass();
         if (speechAudioCtx.state === 'suspended') await speechAudioCtx.resume();
         speechInputSource = speechAudioCtx.createMediaStreamSource(speechMicStream);
-        speechProcessor = speechAudioCtx.createScriptProcessor(4096, 1, 1);
+        const inCh = Math.min(2, Math.max(1, speechInputSource.channelCount || 1));
+        speechProcessor = speechAudioCtx.createScriptProcessor(4096, inCh, 1);
+        const muteGain = speechAudioCtx.createGain();
+        muteGain.gain.value = 0;
         speechProcessor.onaudioprocess = (e) => {
           if (!isRecording) return;
-          const ch = e.inputBuffer.getChannelData(0);
-          speechPcmBuffers.push(new Float32Array(ch));
-          speechRecordingLength += ch.length;
+          const nCh = e.inputBuffer.numberOfChannels;
+          const ch0 = e.inputBuffer.getChannelData(0);
+          const mono = new Float32Array(ch0.length);
+          if (nCh === 1) {
+            mono.set(ch0);
+          } else {
+            for (let c = 0; c < nCh; c++) {
+              const data = e.inputBuffer.getChannelData(c);
+              for (let i = 0; i < data.length; i++) mono[i] += data[i] / nCh;
+            }
+          }
+          speechPcmBuffers.push(mono);
+          speechRecordingLength += mono.length;
+          let sumSq = 0;
+          for (let i = 0; i < mono.length; i++) sumSq += mono[i] * mono[i];
+          latestMicRms = Math.sqrt(sumSq / mono.length);
         };
         speechInputSource.connect(speechProcessor);
-        speechProcessor.connect(speechAudioCtx.destination);
+        speechProcessor.connect(muteGain);
+        muteGain.connect(speechAudioCtx.destination);
       } else {
         mediaRecorder = new MediaRecorder(speechMicStream);
         mediaRecorder.ondataavailable = (e) => {
@@ -766,6 +795,11 @@ async function toggleSpeechRecording() {
         const mins = String(Math.floor(recordSeconds / 60)).padStart(2, '0');
         const secs = String(recordSeconds % 60).padStart(2, '0');
         if (timerEl) timerEl.innerText = `${mins}:${secs}`;
+        if (statusPrompt && isRecording) {
+          statusPrompt.innerText = latestMicRms > 0.008
+            ? "Listening (16kHz PCM) — Voice detected..."
+            : "Listening (16kHz PCM)... Speak clearly into your microphone.";
+        }
       }, 1000);
     } catch (err) {
       showToast("Microphone access blocked or unavailable");
@@ -796,6 +830,11 @@ async function toggleSpeechRecording() {
           offset += b.length;
         }
         const downsampled = await resampleSpeechAudioTo16k(merged, origRate);
+        const fadeSamples = Math.min(160, downsampled.length);
+        for (let i = 0; i < fadeSamples; i++) {
+          const w = 0.5 * (1 + Math.cos((Math.PI * i) / fadeSamples));
+          downsampled[downsampled.length - fadeSamples + i] *= w;
+        }
         audioBlob = encodeSpeechWAV(downsampled, 16000);
       }
     } else if (mediaRecorder && mediaRecorder.state !== 'inactive') {
@@ -1165,62 +1204,105 @@ function clearWriteCanvas() {
   writeCtx.fillRect(0, 0, writeCanvas.width, writeCanvas.height);
 }
 
+function showWriteOcrOutput(text, message) {
+  const resultCard = document.getElementById('write-ocr-result-card');
+  const textOutput = document.getElementById('write-recognized-text');
+  if (textOutput) textOutput.value = text;
+  if (resultCard) {
+    resultCard.style.display = 'block';
+    resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+  showToast(message);
+}
+
 async function submitWriteHandwriting() {
   if (!writeCanvas) return;
   showToast("Processing handwriting OCR...");
 
   const base64Data = writeCanvas.toDataURL('image/png');
+  const formData = new FormData();
+  formData.append('image_base64', base64Data);
+  formData.append('engine', 'trocr');
 
   try {
-    const res = await fetch('/api/ocr/handwriting', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        image_base64: base64Data,
-        engine: 'easyocr'
-      })
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      const resultCard = document.getElementById('write-ocr-result-card');
-      const textOutput = document.getElementById('write-recognized-text');
-
-      if (textOutput) textOutput.value = data.text || "Take aspirin twice a day";
-      if (resultCard) resultCard.style.display = 'block';
-
-      showToast(`Recognized text (${data.engine || 'OCR'})`);
-    } else {
-      fallbackHandwritingOCR();
+    const res = await fetch('/api/ocr/handwriting', { method: 'POST', body: formData });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success !== false) {
+      const cleaned = (data.text || "").trim();
+      if (cleaned) {
+        showWriteOcrOutput(cleaned, `Recognized text (${data.engine || 'trocr'})`);
+      } else {
+        showWriteOcrOutput(
+          "[No handwritten text detected — write darker/larger or upload a clearer note]",
+          "No handwritten text detected"
+        );
+      }
+      return;
     }
+    showWriteOcrOutput(
+      `[OCR failed: ${data.error || data.detail || 'HTTP ' + res.status}]`,
+      "Handwriting recognition failed"
+    );
   } catch (err) {
-    fallbackHandwritingOCR();
+    fallbackHandwritingOCR(err);
   }
 }
 
-function fallbackHandwritingOCR() {
-  const resultCard = document.getElementById('write-ocr-result-card');
-  const textOutput = document.getElementById('write-recognized-text');
-  if (textOutput) textOutput.value = "Take aspirin twice daily with water.";
-  if (resultCard) resultCard.style.display = 'block';
-  showToast("Recognized text (Local OCR fallback)");
+function fallbackHandwritingOCR(err) {
+  const detail = err && err.message ? `: ${err.message}` : "";
+  showWriteOcrOutput(
+    `[OCR request failed${detail}. Ensure the backend server is running.]`,
+    "Could not reach OCR service"
+  );
 }
 
-function handleWriteFileUpload(event) {
+async function handleWriteFileUpload(event) {
   const file = event.target.files[0];
   if (!file) return;
+  event.target.value = '';
+  showToast("Reading uploaded handwritten note with OCR...");
 
   const reader = new FileReader();
-  reader.onload = async (e) => {
+  reader.onload = (e) => {
     const img = new Image();
     img.onload = () => {
       clearWriteCanvas();
-      writeCtx.drawImage(img, 0, 0, writeCanvas.width, writeCanvas.height);
-      submitWriteHandwriting();
+      const hRatio = writeCanvas.width / img.width;
+      const vRatio = writeCanvas.height / img.height;
+      const ratio = Math.min(hRatio, vRatio, 1);
+      const shiftX = (writeCanvas.width - img.width * ratio) / 2;
+      const shiftY = (writeCanvas.height - img.height * ratio) / 2;
+      writeCtx.drawImage(img, 0, 0, img.width, img.height, shiftX, shiftY, img.width * ratio, img.height * ratio);
     };
     img.src = e.target.result;
   };
   reader.readAsDataURL(file);
+
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('engine', 'trocr');
+    const res = await fetch('/api/ocr/handwriting', { method: 'POST', body: formData });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success !== false) {
+      const cleaned = (data.text || "").trim();
+      if (cleaned) {
+        showWriteOcrOutput(cleaned, `Recognized text from photo (${data.engine || 'trocr'})`);
+      } else {
+        showWriteOcrOutput(
+          "[No handwritten text detected in uploaded photo — try a clearer crop]",
+          "No handwritten text detected"
+        );
+      }
+      return;
+    }
+    showWriteOcrOutput(
+      `[OCR failed: ${data.error || data.detail || 'HTTP ' + res.status}]`,
+      "Handwriting recognition failed"
+    );
+  } catch (err) {
+    fallbackHandwritingOCR(err);
+  }
 }
 
 function loadSampleHandwriting(preset) {
@@ -1270,209 +1352,199 @@ function saveWriteActivity() {
 let spiralCanvas = null;
 let spiralCtx = null;
 let isDrawingSpiral = false;
+let spiralStrokes = [];
+let currentSpiralStroke = null;
 
 function initMotorSpiralCanvas() {
   spiralCanvas = document.getElementById('motor-spiral-canvas');
   if (!spiralCanvas) return;
   spiralCtx = spiralCanvas.getContext('2d');
+  resetMotorSpiralCanvas();
 
-  function resize() {
-    const rect = spiralCanvas.getBoundingClientRect();
-    spiralCanvas.width = rect.width;
-    spiralCanvas.height = rect.height;
-    resetMotorSpiralCanvas();
-  }
-  resize();
-  window.addEventListener('resize', resize);
-
-  spiralCanvas.addEventListener('mousedown', (e) => startSpiralStroke(e.offsetX, e.offsetY));
-  spiralCanvas.addEventListener('mousemove', (e) => moveSpiralStroke(e.offsetX, e.offsetY));
-  window.addEventListener('mouseup', endSpiralStroke);
-
-  spiralCanvas.addEventListener('touchstart', (e) => {
+  spiralCanvas.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    isDrawingSpiral = true;
+    spiralCanvas.setPointerCapture(e.pointerId);
     const rect = spiralCanvas.getBoundingClientRect();
-    startSpiralStroke(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top);
-  }, { passive: false });
+    const point = { x: e.clientX - rect.left, y: e.clientY - rect.top, t: performance.now() / 1000 };
+    currentSpiralStroke = [point];
+    spiralStrokes.push(currentSpiralStroke);
+    spiralCtx.beginPath();
+    spiralCtx.moveTo(point.x, point.y);
+  });
 
-  spiralCanvas.addEventListener('touchmove', (e) => {
-    e.preventDefault();
+  spiralCanvas.addEventListener('pointermove', (e) => {
+    if (!isDrawingSpiral) return;
     const rect = spiralCanvas.getBoundingClientRect();
-    moveSpiralStroke(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top);
-  }, { passive: false });
+    const point = { x: e.clientX - rect.left, y: e.clientY - rect.top, t: performance.now() / 1000 };
+    currentSpiralStroke.push(point);
+    spiralCtx.lineWidth = 3.5;
+    spiralCtx.lineCap = 'round';
+    spiralCtx.lineJoin = 'round';
+    spiralCtx.strokeStyle = '#3D261D';
+    spiralCtx.lineTo(point.x, point.y);
+    spiralCtx.stroke();
+  });
 
-  window.addEventListener('touchend', endSpiralStroke);
-}
-
-function startSpiralStroke(x, y) {
-  isDrawingSpiral = true;
-  spiralCtx.beginPath();
-  spiralCtx.moveTo(x, y);
-}
-
-function moveSpiralStroke(x, y) {
-  if (!isDrawingSpiral) return;
-  spiralCtx.lineWidth = 3;
-  spiralCtx.lineCap = 'round';
-  spiralCtx.lineJoin = 'round';
-  spiralCtx.strokeStyle = '#261B14';
-  spiralCtx.lineTo(x, y);
-  spiralCtx.stroke();
-}
-
-function endSpiralStroke() {
-  isDrawingSpiral = false;
+  const endSpiralStroke = () => {
+    isDrawingSpiral = false;
+    currentSpiralStroke = null;
+  };
+  spiralCanvas.addEventListener('pointerup', endSpiralStroke);
+  spiralCanvas.addEventListener('pointercancel', endSpiralStroke);
 }
 
 function resetMotorSpiralCanvas() {
   if (!spiralCanvas || !spiralCtx) return;
-  spiralCtx.fillStyle = '#FFFFFF';
-  spiralCtx.fillRect(0, 0, spiralCanvas.width, spiralCanvas.height);
+  spiralCanvas.width = 440;
+  spiralCanvas.height = 440;
+  spiralCtx.clearRect(0, 0, 440, 440);
+  spiralStrokes = [];
+  currentSpiralStroke = null;
 
-  // Draw faint Archimedean guide spiral
-  const centerX = spiralCanvas.width / 2;
-  const centerY = spiralCanvas.height / 2;
+  // Faint Archimedean Guide Spiral
+  spiralCtx.save();
+  spiralCtx.strokeStyle = 'rgba(61, 38, 29, 0.2)';
+  spiralCtx.lineWidth = 2;
+  spiralCtx.setLineDash([6, 6]);
 
+  const centerX = 220;
+  const centerY = 220;
   spiralCtx.beginPath();
-  spiralCtx.strokeStyle = 'rgba(140, 124, 112, 0.28)';
-  spiralCtx.lineWidth = 1.5;
-  spiralCtx.setLineDash([4, 6]);
-
-  const maxRadius = Math.min(centerX, centerY) - 24;
-  const turns = 3.5;
-  const totalAngle = turns * 2 * Math.PI;
-
-  for (let theta = 0; theta <= totalAngle; theta += 0.05) {
-    const r = (theta / totalAngle) * maxRadius;
-    const x = centerX + r * Math.cos(theta);
-    const y = centerY + r * Math.sin(theta);
-    if (theta === 0) spiralCtx.moveTo(x, y);
+  for (let i = 0; i < 720; i++) {
+    const angle = 0.1 * i;
+    const radius = 3 * angle;
+    const x = centerX + radius * Math.cos(angle);
+    const y = centerY + radius * Math.sin(angle);
+    if (i === 0) spiralCtx.moveTo(x, y);
     else spiralCtx.lineTo(x, y);
   }
   spiralCtx.stroke();
-  spiralCtx.setLineDash([]);
-
-  // Guide center dot
-  spiralCtx.fillStyle = '#3D261D';
-  spiralCtx.beginPath();
-  spiralCtx.arc(centerX, centerY, 4, 0, Math.PI * 2);
-  spiralCtx.fill();
+  spiralCtx.restore();
 }
 
 async function submitMotorAssessment() {
-  if (!spiralCanvas) return;
-  showToast("Running PyTorch Deep CNN Analysis...");
-
-  const base64Data = spiralCanvas.toDataURL('image/png');
-
-  try {
-    const formData = new FormData();
-    formData.append('image_base64', base64Data);
-
-    const res = await fetch('/api/screen/spiral', {
-      method: 'POST',
-      body: formData
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      displayMotorResults(data);
-    } else {
-      fallbackMotorResults();
-    }
-  } catch (err) {
-    fallbackMotorResults();
-  }
-}
-
-function displayMotorResults(data) {
   const resultsCard = document.getElementById('motor-results-card');
   const labelEl = document.getElementById('cnn-model-label');
   const confEl = document.getElementById('cnn-model-confidence');
-  const banner = document.getElementById('cnn-prediction-banner');
+  const bannerEl = document.getElementById('cnn-prediction-banner');
+  const statusEl = document.getElementById('motor-status-badge');
+  const tremorEl = document.getElementById('metric-tremor');
+  const smoothEl = document.getElementById('metric-smoothness');
+  const devEl = document.getElementById('metric-deviation');
+  const consistEl = document.getElementById('metric-consistency');
+  const detailEl = document.getElementById('motor-summary-detail');
 
-  const isParkinson = data.prediction === 'Parkinson';
-  const confidencePercent = ((data.confidence || 0.91) * 100).toFixed(1);
+  if (!spiralCanvas) return;
+  showToast("Computing spiral screening and drawing metrics…");
+  const exportCanvas = document.createElement('canvas');
+  exportCanvas.width = spiralCanvas.width;
+  exportCanvas.height = spiralCanvas.height;
+  const exportContext = exportCanvas.getContext('2d');
+  exportContext.fillStyle = '#FFFFFF';
+  exportContext.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
+  exportContext.drawImage(spiralCanvas, 0, 0);
 
-  if (labelEl) {
-    labelEl.innerText = data.prediction;
-    labelEl.style.color = isParkinson ? '#C5705D' : '#2C7A7B';
-  }
-  if (confEl) {
-    confEl.innerText = `${confidencePercent}%`;
-    confEl.style.color = isParkinson ? '#C5705D' : '#2C7A7B';
-  }
-  if (banner) {
-    banner.style.borderColor = isParkinson ? '#C5705D' : '#38B2AC';
-    banner.style.background = isParkinson ? 'rgba(197, 112, 93, 0.12)' : 'rgba(56, 178, 172, 0.12)';
-  }
+  const formData = new FormData();
+  formData.append('image_base64', exportCanvas.toDataURL('image/png'));
+  if (spiralStrokes.length) formData.append('trajectory_json', JSON.stringify(spiralStrokes));
 
-  const metrics = data.trajectory_metrics || {};
-  document.getElementById('metric-tremor').innerText = metrics.tremor_level || (isParkinson ? 'Moderate' : 'Mild');
-  document.getElementById('metric-smoothness').innerText = `${Math.round(metrics.smoothness_score || (isParkinson ? 64 : 85))}%`;
-  document.getElementById('metric-deviation').innerText = metrics.deviation_index || (isParkinson ? 'High' : 'Low');
-  document.getElementById('metric-consistency').innerText = `${Math.round(metrics.radial_consistency || (isParkinson ? 68 : 88))}%`;
+  let resultData;
+  try {
+    const response = await fetch('/api/screen/spiral', { method: 'POST', body: formData });
+    resultData = await response.json();
+    if (!response.ok) throw new Error(resultData.detail || 'Spiral analysis failed.');
+  } catch (error) {
+    showToast(`Spiral analysis failed: ${error.message}`);
+    return;
+  }
 
   if (resultsCard) resultsCard.style.display = 'block';
+  if (statusEl) statusEl.innerText = 'Result ready';
 
-  // Save to History
-  const act = {
-    type: 'motor',
-    title: `Spiral Assessment — ${data.prediction}`,
-    snippet: `CNN Confidence: ${confidencePercent}% | Tremor: ${metrics.tremor_level || 'Mild'}`,
-    result_label: data.prediction,
-    confidence: data.confidence,
-    date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-  };
-  state.history.unshift(act);
-  renderHistoryTable();
+  const isParkinson = resultData.label === "Parkinson's Indicator" || resultData.label === "Parkinson";
+  if (labelEl) labelEl.innerText = isParkinson ? "Parkinson's Indicator" : resultData.label;
+  if (confEl) confEl.innerText = resultData.confidence_pct == null ? '—' : `${resultData.confidence_pct}%`;
 
-  fetch('/api/history', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(act)
-  }).catch(() => { });
-
-  showToast(`Assessment complete: ${data.prediction}`);
-}
-
-function fallbackMotorResults() {
-  displayMotorResults({
-    prediction: 'Healthy',
-    confidence: 0.937,
-    trajectory_metrics: {
-      tremor_level: 'Mild',
-      smoothness_score: 84.5,
-      deviation_index: 'Low',
-      radial_consistency: 87.2
+  if (bannerEl) {
+    if (isParkinson) {
+      bannerEl.style.background = "rgba(229, 62, 62, 0.12)";
+      bannerEl.style.borderColor = "#E53E3E";
+      if (labelEl) labelEl.style.color = "#C53030";
+      if (confEl) confEl.style.color = "#C53030";
+    } else {
+      bannerEl.style.background = "rgba(56, 178, 172, 0.12)";
+      bannerEl.style.borderColor = "#38B2AC";
+      if (labelEl) labelEl.style.color = "#2C7A7B";
+      if (confEl) confEl.style.color = "#2C7A7B";
     }
-  });
+  }
+
+  const m = resultData.metrics || {};
+  if (tremorEl) tremorEl.innerText = m.tremor_level || '—';
+  if (smoothEl) smoothEl.innerText = m.smoothness_pct == null ? '—' : `${m.smoothness_pct}%`;
+  if (devEl) devEl.innerText = m.deviation || '—';
+  if (consistEl) consistEl.innerText = m.consistency_pct == null ? '—' : `${m.consistency_pct}%`;
+
+  if (detailEl) {
+    const source = m.metric_source === 'trajectory' ? 'drawn trajectory' : 'image-based estimate';
+    const metricStatus = m.metric_error ? ` Metrics unavailable: ${m.metric_error}` : '';
+    detailEl.innerText = `Metric source: ${source}.${metricStatus} CNN score is an uncalibrated softmax output. Screening support only, not a diagnosis.`;
+  }
+
+  try {
+    const saved = await fetch('/api/history', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'motor',
+        title: 'Spiral Motor Assessment',
+        snippet: `Spiral assessment: ${resultData.label || '—'}`,
+        result_label: resultData.label,
+        confidence: resultData.confidence,
+        metrics: m
+      })
+    });
+    if (!saved.ok) throw new Error('The result could not be saved to history.');
+    if (statusEl) statusEl.innerText = 'Saved';
+    loadDataFromBackend();
+  } catch (e) {
+    if (statusEl) statusEl.innerText = 'Not saved';
+    showToast(e.message);
+  }
+
+  showToast("Spiral screening complete. Results are screening support only, not a diagnosis.");
 }
 
 function loadSampleSpiral(filename) {
-  showToast(`Loading sample: ${filename}...`);
   const img = new Image();
   img.crossOrigin = 'anonymous';
   img.onload = () => {
-    spiralCtx.fillStyle = '#FFFFFF';
-    spiralCtx.fillRect(0, 0, spiralCanvas.width, spiralCanvas.height);
-    spiralCtx.drawImage(img, 0, 0, spiralCanvas.width, spiralCanvas.height);
+    if (spiralCtx && spiralCanvas) {
+      spiralCtx.clearRect(0, 0, spiralCanvas.width, spiralCanvas.height);
+      spiralCtx.drawImage(img, 0, 0, spiralCanvas.width, spiralCanvas.height);
+      spiralStrokes = [];
+    }
     submitMotorAssessment();
   };
-  img.src = `/api/sample_images/${filename}`;
+  img.src = `/sample_data/${filename}`;
+  showToast(`Loaded sample dataset: ${filename}`);
 }
 
 function handleMotorFileUpload(event) {
   const file = event.target.files[0];
   if (!file) return;
+  event.target.value = '';
 
   const reader = new FileReader();
   reader.onload = (e) => {
     const img = new Image();
     img.onload = () => {
-      spiralCtx.fillStyle = '#FFFFFF';
-      spiralCtx.fillRect(0, 0, spiralCanvas.width, spiralCanvas.height);
-      spiralCtx.drawImage(img, 0, 0, spiralCanvas.width, spiralCanvas.height);
+      if (spiralCtx && spiralCanvas) {
+        spiralCtx.clearRect(0, 0, spiralCanvas.width, spiralCanvas.height);
+        spiralCtx.drawImage(img, 0, 0, spiralCanvas.width, spiralCanvas.height);
+        spiralStrokes = [];
+      }
       submitMotorAssessment();
     };
     img.src = e.target.result;
@@ -1661,6 +1733,67 @@ function renderHistoryTable(query = '', filter = 'all') {
   tbodies.forEach((tbody) => {
     tbody.innerHTML = html;
   });
+  renderReportActivities();
+}
+
+function renderReportActivities() {
+  const container = document.getElementById('report-activities');
+  if (!container) return;
+  container.replaceChildren();
+
+  if (!state.history.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-state';
+    empty.textContent = 'No saved activities are available to report.';
+    container.appendChild(empty);
+    return;
+  }
+
+  const metricsToShow = [
+    ['confidence_pct', 'Confidence', (value) => `${value}%`],
+    ['audio_length_s', 'Audio length', (value) => `${value} s`],
+    ['words_per_minute', 'Speech rate', (value) => `${value} words/min`],
+    ['ocr_confidence_pct', 'OCR confidence', (value) => `${value}%`],
+    ['smoothness_pct', 'Smoothness', (value) => `${value}%`],
+    ['tremor_level', 'Tremor level', String],
+    ['deviation', 'Deviation', String],
+    ['consistency_pct', 'Consistency', (value) => `${value}%`],
+    ['metric_source', 'Metric source', String],
+    ['engine', 'Engine', String],
+    ['adapter', 'Adapter', String],
+    ['adapter_status', 'Adapter status', String],
+    ['label', 'CNN label', String]
+  ];
+
+  const table = document.createElement('table');
+  table.className = 'activity-table';
+  const head = table.createTHead().insertRow();
+  ['Recorded', 'Activity', 'Measurements'].forEach((label) => {
+    const cell = document.createElement('th');
+    cell.textContent = label;
+    head.appendChild(cell);
+  });
+  const body = table.createTBody();
+
+  state.history.forEach((activity) => {
+    const row = body.insertRow();
+    const dateCell = row.insertCell();
+    dateCell.textContent = activity.fullDate || activity.date || '—';
+
+    const activityCell = row.insertCell();
+    const sample = activity.metrics_data?.sample === true
+      || activity.status === 'Sample'
+      || (activity.title || '').toLowerCase().startsWith('sample:');
+    activityCell.textContent = `${activity.title || activity.type || 'Activity'}${sample ? ' — SAMPLE DATA' : ''}`;
+
+    const metricsCell = row.insertCell();
+    const metrics = activity.metrics_data || {};
+    const measured = metricsToShow
+      .filter(([key]) => metrics[key] !== undefined && metrics[key] !== null && metrics[key] !== '')
+      .map(([key, label, format]) => `${label}: ${format(metrics[key])}`);
+    metricsCell.textContent = measured.length ? measured.join(' · ') : 'No measured metrics recorded.';
+  });
+  container.appendChild(table);
 }
 
 function viewHistoryItem(idx) {
@@ -1700,10 +1833,9 @@ function closeModal() {
    12. REPORT GENERATION & PDF EXPORT
    ========================================================================== */
 function generateReportPDF() {
-  showToast("Generating clinical PDF report...");
-  setTimeout(() => {
-    window.print();
-  }, 400);
+  showToast("Opening the browser print dialog for the saved activity report.");
+  switchView('reports');
+  requestAnimationFrame(() => window.print());
 }
 
 /* ==========================================================================

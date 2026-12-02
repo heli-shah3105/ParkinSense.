@@ -231,6 +231,7 @@ def save_activity(
         "result_label": result_label,
         "confidence": confidence,
         "metrics": metrics or {},
+        "metrics_data": metrics or {},
         "date": date_str,
         "fullDate": full_date,
         "status": status,
@@ -261,10 +262,19 @@ def get_activities(limit: int = 50) -> List[Dict[str, Any]]:
         elif r["activity_type"] == "writing":
             metrics_summary = f"{metrics_dict.get('words', len(r['snippet'].split()))} words recognized"
         elif r["activity_type"] == "motor":
-            c = metrics_dict.get('consistency', '80%')
-            s = metrics_dict.get('smoothness', '75%')
-            t = metrics_dict.get('tremor', 'Mild')
-            metrics_summary = f"Consistency: {c} • Smoothness: {s} • Tremor: {t}"
+            values = []
+            if metrics_dict.get("consistency_pct") is not None:
+                values.append(f"Consistency: {metrics_dict['consistency_pct']}%")
+            elif metrics_dict.get("consistency") is not None:
+                values.append(f"Consistency: {metrics_dict['consistency']}")
+            if metrics_dict.get("smoothness_pct") is not None:
+                values.append(f"Smoothness: {metrics_dict['smoothness_pct']}%")
+            elif metrics_dict.get("smoothness") is not None:
+                values.append(f"Smoothness: {metrics_dict['smoothness']}")
+            tremor_val = metrics_dict.get("tremor_level") or metrics_dict.get("tremor")
+            if tremor_val:
+                values.append(f"Tremor: {tremor_val}")
+            metrics_summary = " • ".join(values)
 
         results.append({
             "id": r["id"],
@@ -355,17 +365,20 @@ def get_progress_trends() -> Dict[str, Any]:
 
         if act_type == "motor":
             score = 80.0
-            if "smoothness" in m:
+            if m.get("smoothness_pct") is not None:
+                score = float(m["smoothness_pct"])
+            elif "smoothness" in m:
                 score = float(str(m["smoothness"]).replace("%", ""))
             elif r["confidence"]:
                 score = round(r["confidence"] * 100, 1)
             latest_motor = score
+            cons_val = f"{m['consistency_pct']}%" if m.get("consistency_pct") is not None else m.get("consistency", "80%")
             motor_timeline.append({
                 "session": f"S{len(motor_timeline) + 1}",
                 "date": date_label,
                 "score": score,
-                "tremor": m.get("tremor", "Mild"),
-                "consistency": m.get("consistency", "80%"),
+                "tremor": m.get("tremor_level") or m.get("tremor", "Mild"),
+                "consistency": cons_val,
                 "label": r["result_label"] or "Healthy"
             })
         elif act_type == "speech":

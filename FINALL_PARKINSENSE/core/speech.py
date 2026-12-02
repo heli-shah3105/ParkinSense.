@@ -326,6 +326,17 @@ def get_adapter_transcriber():
     return _adapter_transcriber
 
 
+def prewarm_speech_models():
+    """Pre-warm Wav2Vec2 + LoRA adapters and optional English Whisper helper at startup."""
+    transcriber = get_adapter_transcriber()
+    if transcriber is not None and hasattr(transcriber, "_load_whisper"):
+        try:
+            transcriber._load_whisper()
+        except Exception:
+            pass
+    return transcriber
+
+
 def transcribe_audio_detailed(
     audio_input: Union[str, Path, bytes],
     speaker_id: Optional[str] = None,
@@ -399,12 +410,11 @@ def transcribe_audio_detailed(
             except Exception:
                 pass
 
-    fallback = "I would like to schedule my next physical therapy appointment for tomorrow afternoon."
     return {
-        "transcription": fallback,
-        "raw_transcription": fallback,
-        "confidence": 0.90,
-        "adapter_used": "offline_fallback",
+        "transcription": "",
+        "raw_transcription": "",
+        "confidence": 0.0,
+        "adapter_used": "offline_unavailable",
         "duration_sec": 0.0,
         "lexicon_applied": False,
         "word_timestamps": [],

@@ -657,9 +657,8 @@
            ========================================================================== -->
       <main id="view-motor" class="page-view">
         <div class="page-header">
-          <h1 class="page-title">Spiral (Parkinson's Detection)</h1>
-          <p class="page-subtitle">Complete a guided Archimedean spiral test to evaluate motor smoothness, deviation,
-            and tremor consistency.</p>
+          <h1 class="page-title">Spiral</h1>
+          <p class="page-subtitle">Spiral drawing metrics and an uncalibrated CNN screening score. Screening support only, not a diagnosis.</p>
         </div>
 
         <div class="motor-assessment-layout">
@@ -679,12 +678,9 @@
 
             <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; margin-top: 1.25rem;">
               <button class="btn-secondary" onclick="resetMotorSpiralCanvas()">Reset Canvas</button>
-              <button class="btn-secondary" onclick="document.getElementById('motor-upload-file').click()">Upload
-                Drawing</button>
-              <button class="btn-secondary" onclick="loadSampleSpiral('test_image_healthy.png')"
-                title="Load healthy dataset sample">Sample (Healthy)</button>
-              <button class="btn-secondary" onclick="loadSampleSpiral('test_image_parkinson.png')"
-                title="Load Parkinson dataset sample">Sample (Parkinson)</button>
+              <button class="btn-secondary" onclick="document.getElementById('motor-upload-file').click()">Upload Drawing</button>
+              <button class="btn-secondary" onclick="loadSampleSpiral('test_image_healthy.png')" title="Load dataset image sample">Sample 1</button>
+              <button class="btn-secondary" onclick="loadSampleSpiral('test_image_parkinson.png')" title="Load dataset image sample">Sample 2</button>
               <button class="btn-primary-action" style="width: auto;" onclick="submitMotorAssessment()">
                 Submit Assessment &rarr;
               </button>
@@ -699,7 +695,7 @@
                 <h4 style="font-size: 1.15rem; font-weight: 700;">Spiral Motor Analysis</h4>
                 <p style="font-size: 0.8rem; color: var(--text-muted);">Deep CNN + Trajectory Biomechanics.</p>
               </div>
-              <span class="status-badge" id="motor-status-badge">Saved</span>
+              <span class="status-badge" id="motor-status-badge">—</span>
             </div>
 
             <!-- Deep Learning CNN Prediction Banner -->
@@ -708,14 +704,14 @@
               <div>
                 <div
                   style="font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted);">
-                  Deep Learning CNN Screening</div>
+                  CNN Parkinson's Indicator (screening support)</div>
                 <div id="cnn-model-label"
-                  style="font-size: 1.4rem; font-weight: 800; color: #2C7A7B; margin-top: 0.2rem;">Healthy</div>
+                  style="font-size: 1.4rem; font-weight: 800; color: #2C7A7B; margin-top: 0.2rem;">—</div>
               </div>
               <div style="text-align: right;">
-                <div style="font-size: 0.75rem; color: var(--text-muted);">Confidence Score</div>
+                <div style="font-size: 0.75rem; color: var(--text-muted);">Uncalibrated softmax score</div>
                 <div id="cnn-model-confidence"
-                  style="font-size: 1.4rem; font-weight: 800; font-family: var(--font-mono); color: #2C7A7B;">93.7%
+                  style="font-size: 1.4rem; font-weight: 800; font-family: var(--font-mono); color: #2C7A7B;">—
                 </div>
               </div>
             </div>
@@ -723,27 +719,26 @@
             <div class="metrics-list-grid">
               <div class="metric-tile">
                 <h5>Tremor Level</h5>
-                <div id="metric-tremor" class="value" style="color: #38B2AC;">Mild</div>
+                <div id="metric-tremor" class="value" style="color: #38B2AC;">—</div>
               </div>
               <div class="metric-tile">
                 <h5>Smoothness</h5>
-                <div id="metric-smoothness" class="value" style="color: #805AD5;">76%</div>
+                <div id="metric-smoothness" class="value" style="color: #805AD5;">—</div>
               </div>
               <div class="metric-tile">
                 <h5>Deviation</h5>
-                <div id="metric-deviation" class="value" style="color: #38B2AC;">Low</div>
+                <div id="metric-deviation" class="value" style="color: #38B2AC;">—</div>
               </div>
               <div class="metric-tile">
                 <h5>Consistency</h5>
-                <div id="metric-consistency" class="value" style="color: #6E56CF;">83%</div>
+                <div id="metric-consistency" class="value" style="color: #6E56CF;">—</div>
               </div>
             </div>
 
             <div
               style="background: var(--bg-surface-hover); padding: 1rem; border-radius: var(--radius-md); font-size: 0.85rem; color: var(--text-secondary); border: 1px solid var(--border-light); margin-top: 1rem;">
-              <strong id="motor-summary-text">Screening decision support:</strong> <span
-                id="motor-summary-detail">Results logged to session tracker. Clinical consult recommended if
-                symptomatic.</span>
+              <strong id="motor-summary-text">Screening support only, not a diagnosis.</strong> <span
+                id="motor-summary-detail">No result yet.</span>
             </div>
           </div>
         </div>
@@ -755,22 +750,24 @@
       <main id="view-reports" class="page-view">
         <div class="page-header">
           <h1 class="page-title">Report Generation</h1>
-          <p class="page-subtitle">Export clinical summary reports of your speech, writing, and spiral assessments.</p>
+          <p class="page-subtitle">Print or save a report of activities recorded in this local app.</p>
         </div>
 
         <div class="patient-banner-card">
           <div>
-            <div class="patient-header-badge">MONTHLY SUMMARY REPORT</div>
-            <h3 style="font-size: 1.35rem; font-weight: 700; margin-top: 0.5rem; color: var(--text-primary);">September
-              2026 Clinical Summary</h3>
-            <p style="color: var(--text-secondary); margin-top: 0.25rem;">Includes 24 speech sessions, 18 writing
-              sessions, and 7 Parkinson's spiral assessments.</p>
+            <div class="patient-header-badge">LOCAL ACTIVITY REPORT</div>
+            <h3 style="font-size: 1.35rem; font-weight: 700; margin-top: 0.5rem; color: var(--text-primary);">Recorded Activities</h3>
+            <p style="color: var(--text-secondary); margin-top: 0.25rem;">The latest 50 saved SQLite entries are shown. Screening support only, not a diagnosis.</p>
           </div>
           <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
             <button class="btn-primary-action" style="width: auto;" onclick="generateReportPDF()">
-              Download PDF Report
+              Print / Save report as PDF
             </button>
-            <button class="btn-secondary" onclick="showToast('Report link copied to clipboard')">Share Report</button>
+          </div>
+        </div>
+        <div class="overall-activity-card" style="margin-top:1.25rem;">
+          <div id="report-activities" aria-live="polite">
+            <p class="empty-state">Loading saved activities…</p>
           </div>
         </div>
       </main>
